@@ -24,6 +24,7 @@ const assert = std.debug.assert;
 const base = @import("base");
 const components = @import("components");
 const contract = components.contract;
+const flow_supply = components.flow_supply;
 const frame_transform = components.frame_transform;
 const spec_mod = @import("spec.zig");
 const plan_mod = @import("plan.zig");
@@ -169,10 +170,10 @@ pub fn compileInto(
     return plan;
 }
 
-const Count = struct { nodes: usize, links: usize };
+const Count = struct { nodes: usize, links: usize, output_slots: usize };
 
 /// Counts and byte size only. Never fails: an invalid spec still has a computable footprint.
-/// A connection that cannot be classified is charged the largest transform footprint, so the
+/// A connection that cannot be classified is charged the largest generated footprint, so the
 /// estimate is never below what `compileInto` would need.
 fn measure(spec: *const Spec) Layout {
     var n_states: usize = 0;
@@ -192,13 +193,13 @@ fn measure(spec: *const Spec) Layout {
     const body = findBodyLenient(spec);
     var n_generated: usize = 0;
     var n_links: usize = 0;
+    var generated_outputs: usize = 0;
     for (spec.connections) |c| {
-        const count = countOne(spec, c, body) orelse Count{ .nodes = 1, .links = 3 };
+        const count = countOne(spec, c, body) orelse largestGeneratedCount();
         n_generated += count.nodes;
         n_links += count.links;
+        generated_outputs += count.output_slots;
     }
-    const ft = frame_transform.Model.signature;
-    const generated_outputs = n_generated * @as(usize, ft.outputSlots());
     const n_nodes = spec.components.len + n_generated;
     const n_signals = n_external_slots + n_outputs + generated_outputs;
 
@@ -232,10 +233,21 @@ fn measure(spec: *const Spec) Layout {
 fn countOne(spec: *const Spec, c: spec_mod.ConnectionSpec, body: ?Body) ?Count {
     var diag: Diagnostic = .{};
     const cl = classifyOne(spec, c, body, &diag) catch return null;
-    if (cl.transform) |t| {
-        return .{ .nodes = 1, .links = if (t.needs_attitude) 3 else 2 };
+    if (cl.generated) |g| {
+        return .{ .nodes = 1, .links = g.links(), .output_slots = g.outputSlots() };
     }
-    return .{ .nodes = 0, .links = 1 };
+    return .{ .nodes = 0, .links = 1, .output_slots = 0 };
+}
+
+fn largestGeneratedCount() Count {
+    return .{
+        .nodes = 1,
+        .links = 3,
+        .output_slots = @max(
+            frame_transform.Model.signature.outputSlots(),
+            flow_supply.Model.signature.outputSlots(),
+        ),
+    };
 }
 
 fn checkCounts(layout: Layout, diag: *Diagnostic) CompileError!void {
@@ -482,11 +494,37 @@ const Transform = struct {
     needs_attitude: bool,
 };
 
+const FlowSupply = struct {
+    placement: base.Placement,
+};
+
+/// A node the compiler inserts so authored models stay free of placement and frame math.
+const Generated = union(enum) {
+    transform: Transform,
+    flow_supply: FlowSupply,
+
+    fn outputSlots(self: Generated) usize {
+        return switch (self) {
+            .transform => frame_transform.Model.signature.outputSlots(),
+            .flow_supply => flow_supply.Model.signature.outputSlots(),
+        };
+    }
+
+    /// All generated nodes have one link from the source and one to the target; a world-frame
+    /// transform also reads the body attitude.
+    fn links(self: Generated) usize {
+        return switch (self) {
+            .transform => |t| if (t.needs_attitude) 3 else 2,
+            .flow_supply => 2,
+        };
+    }
+};
+
 const Classified = struct {
     from: SpecEndpoint,
     to: SpecEndpoint,
     gain: f64,
-    transform: ?Transform,
+    generated: ?Generated,
 };
 
 const Body = struct {
@@ -507,11 +545,17 @@ fn classifyOne(
         return error.InvalidGain;
     }
     if (c.attachment == .rigid) return classifyRigid(spec, c, body, diag);
+    if (c.attachment == .airflow) return classifyAirflow(spec, c, diag);
     const from = try specSource(spec, c.from, diag);
     const to = try specTarget(spec, c.to, diag);
     try checkTypes(c, from, to, diag);
     const transform = try frameTransform(spec, from, to, body, diag);
-    return .{ .from = from, .to = to, .gain = c.gain, .transform = transform };
+    return .{
+        .from = from,
+        .to = to,
+        .gain = c.gain,
+        .generated = if (transform) |t| .{ .transform = t } else null,
+    };
 }
 
 /// A rigid attachment is one wire: a component's local wrench output to the designated
@@ -555,7 +599,7 @@ fn classifyRigid(
         .from = from,
         .to = to,
         .gain = c.gain,
-        .transform = .{
+        .generated = .{ .transform = .{
             .apply = .{
                 .mode = .mount,
                 .pre = placement.orientation,
@@ -563,7 +607,43 @@ fn classifyRigid(
                 .r = placement.position,
             },
             .needs_attitude = false,
-        },
+        } },
+    };
+}
+
+/// An airflow attachment is one field wire from a body-frame source to a component's local
+/// input. It becomes a `flow_supply` node placed at the target.
+fn classifyAirflow(
+    spec: *const Spec,
+    c: spec_mod.ConnectionSpec,
+    diag: *Diagnostic,
+) CompileError!Classified {
+    const from = try specSource(spec, c.from, diag);
+    const to = try specTarget(spec, c.to, diag);
+    if (from.ptype.shape != .airflow or from.ptype.frame != .body) {
+        diag.set("airflow attachment {s} -> {s} needs a body-frame airflow output", .{
+            c.from, c.to,
+        });
+        return error.FrameMismatch;
+    }
+    if (to.ptype.shape != .airflow or to.ptype.frame != .local) {
+        diag.set("airflow attachment {s} -> {s} needs a local-frame airflow input", .{
+            c.from, c.to,
+        });
+        return error.FrameMismatch;
+    }
+    if (c.gain != 1.0) {
+        diag.set("airflow attachment {s} -> {s} cannot use a gain", .{ c.from, c.to });
+        return error.InvalidGain;
+    }
+    const target = to.node orelse unreachable;
+    return .{
+        .from = from,
+        .to = to,
+        .gain = 1.0,
+        .generated = .{ .flow_supply = .{
+            .placement = try placementOf(spec, target, diag),
+        } },
     };
 }
 
@@ -612,6 +692,10 @@ fn frameTransform(
         },
         .wrench => {
             diag.set("a wrench may only be driven by a rigid attachment", .{});
+            return error.FrameMismatch;
+        },
+        .airflow => {
+            diag.set("an airflow field may only be driven by an airflow attachment", .{});
             return error.FrameMismatch;
         },
         .vec3 => {},
@@ -894,8 +978,11 @@ fn buildResolved(
     };
     for (spec.connections) |c| {
         const cl = try classifyOne(spec, c, body, diag);
-        if (cl.transform) |t| {
-            try appendTransform(spec, plan, body, cl, t, &st, diag);
+        if (cl.generated) |g| {
+            switch (g) {
+                .transform => |t| try appendTransform(spec, plan, body, cl, t, &st, diag),
+                .flow_supply => |f| try appendFlowSupply(plan, cl, f, &st, diag),
+            }
         } else {
             append(&st, .{
                 .to_node = cl.to.node.?,
@@ -962,6 +1049,47 @@ fn appendTransform(
         .gain = 1.0,
     });
     if (t.needs_attitude) try appendAttitude(spec, plan, body.?, x_node, sig, st, diag);
+    st.generated += 1;
+    st.node_cursor += 1;
+    st.out_cursor += sig.outputSlots();
+}
+
+fn appendFlowSupply(
+    plan: *Plan,
+    cl: Classified,
+    f: FlowSupply,
+    st: *BuildState,
+    diag: *Diagnostic,
+) CompileError!void {
+    const sig = flow_supply.Model.signature;
+    const x_node = st.node_cursor;
+    plan.nodes[x_node] = .{
+        .name = try generatedName(st.generated, diag),
+        .component = .{ .flow_supply = .{ .apply = .{ .placement = f.placement } } },
+        .placement = .{},
+        .n_in = @intCast(sig.inputSlots()),
+        .n_out = @intCast(sig.outputSlots()),
+        .n_state = 0,
+        .state_offset = 0,
+        .out_offset = st.out_cursor,
+        .inputs = @splat(.{}),
+    };
+    const port = sig.inputIndex("airflow").?;
+    append(st, .{
+        .to_node = x_node,
+        .to_port = @intCast(port),
+        .source = sourceSlot(plan, cl.from),
+        .from_node = cl.from.node,
+        .gain = cl.gain,
+    });
+    append(st, .{
+        .to_node = cl.to.node.?,
+        .to_port = @intCast(cl.to.index),
+        .source = plan.n_external_slots + st.out_cursor +
+            contract.slotsBefore(sig.outputs, sig.outputIndex("airflow").?),
+        .from_node = x_node,
+        .gain = 1.0,
+    });
     st.generated += 1;
     st.node_cursor += 1;
     st.out_cursor += sig.outputSlots();
@@ -1939,7 +2067,11 @@ const wing_linear: spec_mod.Component = .{ .wing = .{ .linear = .{
     .oswald = 0.9,
     .alpha_stall_rad = 0.3,
 } } };
-const airflow_station: spec_mod.Component = .{ .airflow = .{ .station = .{} } };
+const airflow_source: spec_mod.Component = .{ .airflow = .{ .freestream = .{} } };
+const air_externals = [_]ExternalSpec{
+    .{ .name = "rho", .dim = base.dim.density },
+    .{ .name = "a", .dim = base.dim.speed },
+};
 
 fn wingCoefficients(alpha: f64) struct { lift: f64, drag: f64 } {
     const cl = 5.0 * alpha;
@@ -1959,7 +2091,31 @@ fn mountedWrench(plan: *const Plan, ws: *const plan_mod.Workspace) !base.Wrench 
     return total;
 }
 
-test "an airflow and a wing at one station drive the mount with a pitch moment" {
+fn airflowAt(ws: *const plan_mod.Workspace, slots: plan_mod.Plan.SignalSlots) base.Airflow {
+    return .{
+        .origin = .{
+            .velocity = vecAt(ws, slots),
+            .density = ws.signals[slots.index + 3],
+            .speed_of_sound = ws.signals[slots.index + 4],
+        },
+        .rate = .{
+            .x = ws.signals[slots.index + 5],
+            .y = ws.signals[slots.index + 6],
+            .z = ws.signals[slots.index + 7],
+        },
+    };
+}
+
+fn bodyAirflowWires() [4]ConnectionSpec {
+    return .{
+        .{ .from = "body.velocity_body", .to = "flow.velocity_body" },
+        .{ .from = "body.rate_body", .to = "flow.rate_body" },
+        .{ .from = "rho", .to = "flow.density" },
+        .{ .from = "a", .to = "flow.speed_of_sound" },
+    };
+}
+
+test "a supplied airflow field and a wing drive the mount with a pitch moment" {
     const place: spec_mod.Placement = .{ .position_m = .{ .x = 0.4 } };
     const initial = components.body.initialState(.{ .velocity_body = .{ .x = 10.0, .z = 1.0 } });
     const spec: Spec = .{
@@ -1973,34 +2129,32 @@ test "an airflow and a wing at one station drive the mount with a pitch moment" 
                 } } },
                 .initial_state = &initial,
             },
-            .{ .name = "station", .component = airflow_station, .placement = place },
+            .{ .name = "flow", .component = airflow_source },
             .{ .name = "wing", .component = wing_linear, .placement = place },
         },
-        .externals = &.{.{ .name = "rho", .dim = base.dim.density }},
-        .connections = &.{
-            .{ .from = "body.velocity_body", .to = "station.velocity_body" },
-            .{ .from = "body.rate_body", .to = "station.rate_body" },
-            .{ .from = "station.alpha", .to = "wing.alpha" },
-            .{ .from = "station.beta", .to = "wing.beta" },
-            .{ .from = "station.airspeed", .to = "wing.airspeed" },
-            .{ .from = "rho", .to = "wing.density" },
+        .externals = &air_externals,
+        .connections = &(bodyAirflowWires() ++ [_]ConnectionSpec{
+            .{ .from = "flow.airflow", .to = "wing.airflow", .attachment = .airflow },
             .{ .from = "wing.wrench", .to = "body.mount", .attachment = .rigid },
-        },
+        }),
     };
     var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
     var ws_storage: [test_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
     var diag: Diagnostic = .{};
     const plan = try compileForTest(&spec, &storage, &diag);
     const ws = plan_mod.Workspace.into(plan, &ws_storage);
-    _ = plan.evaluate(plan.initial_state, &.{1.225}, ws);
+    _ = plan.evaluate(plan.initial_state, &.{ 1.225, 340.0 }, ws);
 
-    const alpha = std.math.atan2(@as(f64, 1.0), @as(f64, 10.0));
-    const alpha_signal = plan.signalIndex("station.alpha").?;
-    const beta_signal = plan.signalIndex("station.beta").?;
-    const speed_signal = plan.signalIndex("station.airspeed").?;
-    try std.testing.expectApproxEqAbs(alpha, ws.signals[alpha_signal], 1e-12);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), ws.signals[beta_signal], 1e-12);
-    try std.testing.expectApproxEqAbs(@sqrt(101.0), ws.signals[speed_signal], 1e-12);
+    const field = airflowAt(ws, plan.signalSlots("__x_0.airflow").?);
+    const flow: base.Flow = .{ .velocity = field.origin.velocity };
+    try std.testing.expectApproxEqAbs(
+        std.math.atan2(@as(f64, 1.0), 10.0),
+        flow.alpha(),
+        1e-12,
+    );
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), flow.beta(), 1e-12);
+    try std.testing.expectApproxEqAbs(@sqrt(101.0), flow.airspeed(), 1e-12);
+    const alpha = flow.alpha();
 
     const c = wingCoefficients(alpha);
     const local = wrenchAt(ws, plan.signalSlots("wing.wrench").?);
@@ -2025,42 +2179,99 @@ test "a rotated placement turns body flow into local lift" {
                 } } },
                 .initial_state = &initial,
             },
-            .{ .name = "station", .component = airflow_station, .placement = place },
+            .{ .name = "flow", .component = airflow_source },
             .{ .name = "wing", .component = wing_linear, .placement = place },
         },
-        .externals = &.{.{ .name = "rho", .dim = base.dim.density }},
-        .connections = &.{
-            .{ .from = "body.velocity_body", .to = "station.velocity_body" },
-            .{ .from = "body.rate_body", .to = "station.rate_body" },
-            .{ .from = "station.alpha", .to = "wing.alpha" },
-            .{ .from = "station.beta", .to = "wing.beta" },
-            .{ .from = "station.airspeed", .to = "wing.airspeed" },
-            .{ .from = "rho", .to = "wing.density" },
+        .externals = &air_externals,
+        .connections = &(bodyAirflowWires() ++ [_]ConnectionSpec{
+            .{ .from = "flow.airflow", .to = "wing.airflow", .attachment = .airflow },
             .{ .from = "wing.wrench", .to = "body.mount", .attachment = .rigid },
-        },
+        }),
     };
     var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
     var ws_storage: [test_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
     var diag: Diagnostic = .{};
     const plan = try compileForTest(&spec, &storage, &diag);
     const ws = plan_mod.Workspace.into(plan, &ws_storage);
-    _ = plan.evaluate(plan.initial_state, &.{1.225}, ws);
+    _ = plan.evaluate(plan.initial_state, &.{ 1.225, 340.0 }, ws);
 
-    const alpha = std.math.atan2(@as(f64, 1.0), @as(f64, 10.0));
-    const alpha_signal = plan.signalIndex("station.alpha").?;
-    try std.testing.expectApproxEqAbs(alpha, ws.signals[alpha_signal], 1e-12);
+    const field = airflowAt(ws, plan.signalSlots("__x_0.airflow").?);
+    // Local +x is body +y, so the supplied field sees 10 m/s of axial flow and +z of alpha.
+    try expectVec(.{ .x = 10.0, .z = 1.0 }, field.origin.velocity);
+    const alpha = (@as(base.Flow, .{ .velocity = field.origin.velocity })).alpha();
     const c = wingCoefficients(alpha);
     const mounted = try mountedWrench(plan, ws);
-    // The placement yaw maps local -x (drag) to body -y; local -z (lift) stays body -z.
     try expectVec(.{ .y = -c.drag, .z = -c.lift }, mounted.force);
     try expectVec(.{}, mounted.moment);
 }
 
+test "the generated supply adds the body rate shift at the target placement" {
+    const initial = components.body.initialState(.{
+        .velocity_body = .{ .x = 20.0 },
+        .rate_body = .{ .z = 2.0 },
+    });
+    const spec: Spec = .{
+        .components = &.{
+            .{
+                .name = "body",
+                .component = .{ .body = .{ .six_dof = .{
+                    .mass_kg = 1.0,
+                    .inertia_kg_m2 = .{ .x = 1.0, .y = 1.0, .z = 1.0 },
+                    .gravity_m_s2 = 0.0,
+                } } },
+                .initial_state = &initial,
+            },
+            .{ .name = "flow", .component = airflow_source },
+            .{
+                .name = "wing",
+                .component = wing_linear,
+                .placement = .{ .position_m = .{ .x = 1.0 } },
+            },
+        },
+        .externals = &air_externals,
+        .connections = &(bodyAirflowWires() ++ [_]ConnectionSpec{
+            .{ .from = "flow.airflow", .to = "wing.airflow", .attachment = .airflow },
+            .{ .from = "wing.wrench", .to = "body.mount", .attachment = .rigid },
+        }),
+    };
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var ws_storage: [test_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+    _ = plan.evaluate(plan.initial_state, &.{ 1.225, 340.0 }, ws);
+
+    const field = airflowAt(ws, plan.signalSlots("__x_0.airflow").?);
+    try expectVec(.{ .x = 20.0, .y = 2.0 }, field.origin.velocity);
+    try expectVec(.{ .z = 2.0 }, field.rate);
+    // omega x p = (+z) x (+x) = +y, so a section 1 m out sees a different local flow.
+    try expectVec(.{ .x = 20.0, .y = 4.0 }, field.sample(.{ .x = 1.0 }).velocity);
+}
+
 const flight_externals = [_]ExternalSpec{
-    .{ .name = "alpha", .dim = base.dim.angle },
-    .{ .name = "beta", .dim = base.dim.angle },
-    .{ .name = "airspeed", .dim = base.dim.speed },
+    .{
+        .name = "velocity_body",
+        .dim = base.dim.speed,
+        .shape = .vec3,
+        .quantity = .velocity,
+        .frame = .body,
+    },
+    .{
+        .name = "rate_body",
+        .dim = base.dim.angular_rate,
+        .shape = .vec3,
+        .quantity = .angular_rate,
+        .frame = .body,
+    },
     .{ .name = "rho", .dim = base.dim.density },
+    .{ .name = "a", .dim = base.dim.speed },
+};
+
+const flight_source_wires = [_]ConnectionSpec{
+    .{ .from = "velocity_body", .to = "flow.velocity_body" },
+    .{ .from = "rate_body", .to = "flow.rate_body" },
+    .{ .from = "rho", .to = "flow.density" },
+    .{ .from = "a", .to = "flow.speed_of_sound" },
 };
 
 test "symmetric wings cancel their moments and add their forces" {
@@ -2069,66 +2280,138 @@ test "symmetric wings cancel their moments and add their forces" {
     const spec: Spec = .{
         .components = &.{
             .{ .name = "body", .component = body_6dof },
+            .{ .name = "flow", .component = airflow_source },
             .{ .name = "left", .component = wing_linear, .placement = left },
             .{ .name = "right", .component = wing_linear, .placement = right },
         },
         .externals = &flight_externals,
-        .connections = &.{
-            .{ .from = "alpha", .to = "left.alpha" },
-            .{ .from = "beta", .to = "left.beta" },
-            .{ .from = "airspeed", .to = "left.airspeed" },
-            .{ .from = "rho", .to = "left.density" },
-            .{ .from = "alpha", .to = "right.alpha" },
-            .{ .from = "beta", .to = "right.beta" },
-            .{ .from = "airspeed", .to = "right.airspeed" },
-            .{ .from = "rho", .to = "right.density" },
+        .connections = &(flight_source_wires ++ [_]ConnectionSpec{
+            .{ .from = "flow.airflow", .to = "left.airflow", .attachment = .airflow },
+            .{ .from = "flow.airflow", .to = "right.airflow", .attachment = .airflow },
             .{ .from = "left.wrench", .to = "body.mount", .attachment = .rigid },
             .{ .from = "right.wrench", .to = "body.mount", .attachment = .rigid },
-        },
+        }),
     };
     var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
     var ws_storage: [test_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
     var diag: Diagnostic = .{};
     const plan = try compileForTest(&spec, &storage, &diag);
     const ws = plan_mod.Workspace.into(plan, &ws_storage);
-    _ = plan.evaluate(plan.initial_state, &.{ 0.1, 0.0, @sqrt(101.0), 1.225 }, ws);
+    const alpha = 0.1;
+    const speed = @sqrt(101.0);
+    _ = plan.evaluate(plan.initial_state, &.{
+        speed * @cos(alpha),
+        0.0,
+        speed * @sin(alpha),
+        0.0,
+        0.0,
+        0.0,
+        1.225,
+        340.0,
+    }, ws);
 
-    const c = wingCoefficients(0.1);
+    const c = wingCoefficients(alpha);
     const mounted = try mountedWrench(plan, ws);
     try expectVec(.{ .x = -2.0 * c.drag, .z = -2.0 * c.lift }, mounted.force);
     try expectVec(.{}, mounted.moment);
 }
 
+test "airflow must use an attachment into a local port" {
+    const components_ok = [_]ComponentSpec{
+        .{ .name = "body", .component = body_6dof },
+        .{ .name = "flow", .component = airflow_source },
+        .{ .name = "wing", .component = wing_linear },
+    };
+    const source_wires = bodyAirflowWires();
+    try expectFails(.{
+        .components = &components_ok,
+        .externals = &air_externals,
+        .connections = &(source_wires ++ [_]ConnectionSpec{.{
+            .from = "flow.airflow",
+            .to = "wing.airflow",
+        }}),
+    }, error.FrameMismatch);
+    try expectFails(.{
+        .components = &components_ok,
+        .externals = &air_externals,
+        .connections = &(source_wires ++ [_]ConnectionSpec{.{
+            .from = "rho",
+            .to = "wing.airflow",
+            .attachment = .airflow,
+        }}),
+    }, error.FrameMismatch);
+    try expectFails(.{
+        .components = &components_ok,
+        .externals = &air_externals,
+        .connections = &(source_wires ++ [_]ConnectionSpec{.{
+            .from = "flow.airflow",
+            .to = "wing.airflow",
+            .attachment = .airflow,
+            .gain = 2.0,
+        }}),
+    }, error.InvalidGain);
+}
+
+const thruster_externals = [_]spec_mod.ExternalSpec{
+    .{ .name = "throttle", .dim = base.dim.dimensionless },
+    .{
+        .name = "velocity_body",
+        .dim = base.dim.speed,
+        .shape = .vec3,
+        .quantity = .velocity,
+        .frame = .body,
+    },
+    .{
+        .name = "rate_body",
+        .dim = base.dim.angular_rate,
+        .shape = .vec3,
+        .quantity = .angular_rate,
+        .frame = .body,
+    },
+    .{ .name = "rho", .dim = base.dim.density },
+    .{ .name = "a", .dim = base.dim.speed },
+};
+
+const thruster_wires = [_]spec_mod.ConnectionSpec{
+    .{ .from = "velocity_body", .to = "flow.velocity_body" },
+    .{ .from = "rate_body", .to = "flow.rate_body" },
+    .{ .from = "rho", .to = "flow.density" },
+    .{ .from = "a", .to = "flow.speed_of_sound" },
+    .{ .from = "throttle", .to = "motor.throttle" },
+    .{ .from = "flow.airflow", .to = "motor.airflow", .attachment = .airflow },
+    .{ .from = "motor.wrench", .to = "body.mount", .attachment = .rigid },
+};
+
+fn thrusterComponent() components.Component {
+    return .{ .thruster = .{ .linear_decay = .{
+        .static_thrust_n = 40.0,
+        .max_speed_ms = 60.0,
+        .max_crossflow_ms = 10.0,
+    } } };
+}
+
 test "a thruster wrench at a lateral offset produces a yaw moment" {
-    const place: spec_mod.Placement = .{ .position_m = .{ .y = 1.0 } };
     const spec: Spec = .{
         .components = &.{
             .{ .name = "body", .component = body_6dof },
+            .{ .name = "flow", .component = airflow_source },
             .{
                 .name = "motor",
-                .component = .{ .thruster = .{ .linear_decay = .{
-                    .static_thrust_n = 40.0,
-                    .max_speed_ms = 60.0,
-                } } },
-                .placement = place,
+                .component = thrusterComponent(),
+                .placement = .{ .position_m = .{ .y = 1.0 } },
             },
         },
-        .externals = &.{
-            .{ .name = "throttle", .dim = base.dim.dimensionless },
-            .{ .name = "airspeed", .dim = base.dim.speed },
-        },
-        .connections = &.{
-            .{ .from = "throttle", .to = "motor.throttle" },
-            .{ .from = "airspeed", .to = "motor.airspeed" },
-            .{ .from = "motor.wrench", .to = "body.mount", .attachment = .rigid },
-        },
+        .externals = &thruster_externals,
+        .connections = &thruster_wires,
     };
     var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
     var ws_storage: [test_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
     var diag: Diagnostic = .{};
     const plan = try compileForTest(&spec, &storage, &diag);
     const ws = plan_mod.Workspace.into(plan, &ws_storage);
-    _ = plan.evaluate(plan.initial_state, &.{ 1.0, 0.0 }, ws);
+    _ = plan.evaluate(plan.initial_state, &.{
+        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.225, 340.0,
+    }, ws);
 
     const local = wrenchAt(ws, plan.signalSlots("motor.wrench").?);
     try expectVec(.{ .x = 40.0 }, local.force);
@@ -2137,9 +2420,62 @@ test "a thruster wrench at a lateral offset produces a yaw moment" {
     // r x F = (+y) x (+x * T) = -z * T: a yaw moment to the left.
     try expectVec(.{ .x = 40.0 }, mounted.force);
     try expectVec(.{ .z = -40.0 }, mounted.moment);
-    try std.testing.expectApproxEqAbs(
-        @as(f64, 40.0),
-        ws.signals[plan.signalIndex("motor.thrust").?],
-        1e-12,
+}
+
+test "a rotated thruster sends its force along the aimed body axis" {
+    const spec: Spec = .{
+        .components = &.{
+            .{ .name = "body", .component = body_6dof },
+            .{ .name = "flow", .component = airflow_source },
+            .{
+                .name = "motor",
+                .component = thrusterComponent(),
+                .placement = .{ .attitude_rad = .{ .z = std.math.pi / 2.0 } },
+            },
+        },
+        .externals = &thruster_externals,
+        .connections = &thruster_wires,
+    };
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var ws_storage: [test_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+    // Local +x is body +y, so a 30 m/s body velocity along +y is pure axial flow.
+    _ = plan.evaluate(plan.initial_state, &.{
+        1.0, 0.0, 30.0, 0.0, 0.0, 0.0, 0.0, 1.225, 340.0,
+    }, ws);
+
+    const mounted = try mountedWrench(plan, ws);
+    try expectVec(.{ .y = 20.0 }, mounted.force);
+    try expectVec(.{}, mounted.moment);
+}
+
+test "a supplied airflow spec fits exactly in bytesNeeded" {
+    const place: spec_mod.Placement = .{ .position_m = .{ .x = 0.4 } };
+    const initial = components.body.initialState(.{ .velocity_body = .{ .x = 10.0 } });
+    const spec: Spec = .{
+        .components = &.{
+            .{
+                .name = "body",
+                .component = body_6dof,
+                .initial_state = &initial,
+            },
+            .{ .name = "flow", .component = airflow_source },
+            .{ .name = "wing", .component = wing_linear, .placement = place },
+        },
+        .externals = &air_externals,
+        .connections = &(bodyAirflowWires() ++ [_]ConnectionSpec{
+            .{ .from = "flow.airflow", .to = "wing.airflow", .attachment = .airflow },
+            .{ .from = "wing.wrench", .to = "body.mount", .attachment = .rigid },
+        }),
+    };
+    const needed = bytesNeeded(&spec);
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    _ = try compileInto(storage[0..needed], &spec, &diag);
+    try std.testing.expectError(
+        error.BufferTooSmall,
+        compileInto(storage[0 .. needed - 1], &spec, &diag),
     );
 }

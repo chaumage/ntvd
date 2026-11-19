@@ -9,10 +9,10 @@
 //!     any input, including NaN and infinity.
 //!   * Compilation is deterministic.
 //!
-//! The generator covers scalar signals, wide vector/wrench ports with placements, and
-//! cross-frame and rigid connections that make the compiler insert transform nodes. The
-//! coverage block names every error class the generator can reach; two defensive classes
-//! are intentionally out of reach with the closed kind set (see the comment there).
+//! The generator covers scalar signals, wide vector/wrench/airflow ports with placements, and
+//! cross-frame, rigid and airflow connections that make the compiler insert transform and flow
+//! supply nodes. The coverage block names every error class the generator can reach; two
+//! defensive classes are intentionally out of reach with the closed kind set (see the comment).
 //!
 //! Deterministic by construction: the seed and the iteration count are build options, so a
 //! failure is reproduced with `zig build fuzz -Dfuzz-seed=<seed> -Dfuzz-iterations=<n>`.
@@ -39,7 +39,7 @@ const max_nodes = max_comps + max_conn;
 const path_len = 32;
 
 /// One external definition. A local-frame vector deliberately has no owning component and is
-/// rejected only when it is used in a connection.
+/// rejected only when it is used in a connection. The airflow external is a body-frame field.
 const ExtDef = struct {
     dim: Dim,
     shape: Shape = .scalar,
@@ -57,7 +57,7 @@ const ext_defs = [max_ext]ExtDef{
     .{ .dim = base.dim.speed, .shape = .vec3, .quantity = .velocity, .frame = .body },
     .{ .dim = base.dim.angular_rate, .shape = .vec3, .quantity = .angular_rate, .frame = .body },
     .{ .dim = base.dim.force, .shape = .vec3, .quantity = .force, .frame = .body },
-    .{ .dim = .{}, .shape = .quat, .quantity = .quaternion, .frame = .body },
+    .{ .dim = .{}, .shape = .airflow, .quantity = .airflow, .frame = .body },
     .{ .dim = base.dim.force, .shape = .vec3, .quantity = .force, .frame = .world },
     .{ .dim = base.dim.force, .shape = .vec3, .quantity = .force, .frame = .local },
 };
@@ -131,10 +131,11 @@ fn randomComponent(rng: *Rng) model.Component {
         50...64 => .{ .thruster = .{ .linear_decay = .{
             .static_thrust_n = positive,
             .max_speed_ms = rng.range(10.0, 80.0),
+            .max_crossflow_ms = rng.range(0.0, 20.0),
         } } },
         65...83 => .{ .point_mass = .{ .rigid = .{ .mass_kg = positive } } },
         84...89 => bodyModel(rng),
-        90...93 => .{ .airflow = .{ .station = .{} } },
+        90...93 => .{ .airflow = .{ .freestream = .{} } },
         94...96 => wingModel(rng),
         97...98 => .{ .load = .{ .point = .{} } },
         else => transformModel(rng),
@@ -257,6 +258,29 @@ fn pickWrenchSource(g: *const Generated, rng: *Rng, out: *[path_len]u8) ?WrenchS
     return .{ .text = text, .component = owners[i] };
 }
 
+const AirflowTarget = struct { text: []const u8, component: u16 };
+
+/// A component's local airflow input, used as a flow supply target.
+fn pickAirflowTarget(g: *const Generated, rng: *Rng, out: *[path_len]u8) ?AirflowTarget {
+    var owners: [max_comps]u16 = undefined;
+    var names: [max_comps][]const u8 = undefined;
+    var n: usize = 0;
+    for (g.components[0..g.n_comps], 0..) |c, ci| {
+        for (c.component.signature().inputs) |port| {
+            if (port.ptype.shape != .airflow or port.ptype.frame != .local) continue;
+            owners[n] = @intCast(ci);
+            names[n] = port.name;
+            n += 1;
+        }
+    }
+    if (n == 0) return null;
+    const i = rng.below(@intCast(n));
+    const text = std.fmt.bufPrint(out, "{s}.{s}", .{
+        g.components[owners[i]].name, names[i],
+    }) catch unreachable;
+    return .{ .text = text, .component = owners[i] };
+}
+
 /// A non-mount input, used as an invalid rigid attachment target.
 fn pickNonMountInput(g: *const Generated, rng: *Rng, out: *[path_len]u8) ?[]const u8 {
     var texts: [max_comps * limits.max_ports][]const u8 = undefined;
@@ -355,6 +379,8 @@ fn generateComponents(g: *Generated, rng: *Rng) void {
 fn wireInputs(g: *Generated, rng: *Rng) void {
     for (g.components[0..g.n_comps]) |c| {
         for (c.component.signature().inputs) |port| {
+            // Airflow inputs are driven only by `.airflow` attachments below.
+            if (port.ptype.shape == .airflow) continue;
             const copies: u32 = switch (rng.below(20)) {
                 0 => 0,
                 1 => 2,
@@ -409,6 +435,35 @@ fn addRigidAttachments(g: *Generated, rng: *Rng) void {
     addAttachment(g, source, target, .rigid, 1.0);
 }
 
+/// Airflow attachments exercise the generated flow supply and its frame, shape, gain and
+/// placement faults. The source is sometimes a body-frame field, sometimes any signal.
+fn addAirflowAttachments(g: *Generated, rng: *Rng) void {
+    if (rng.below(6) != 0) return;
+    var from_buf: [path_len]u8 = undefined;
+    var to_buf: [path_len]u8 = undefined;
+
+    const source = if (rng.below(12) != 0)
+        (pickSource(g, rng, components.contract.airflow(.body), .compatible, &from_buf) orelse
+            return).text
+    else blk: {
+        const dummy: PortType = .{ .dim = base.dim.dimensionless };
+        break :blk (pickSource(g, rng, dummy, .any, &from_buf) orelse return).text;
+    };
+
+    if (rng.below(12) == 0) {
+        const target = pickNonMountInput(g, rng, &to_buf) orelse return;
+        addAttachment(g, source, target, .airflow, 1.0);
+        return;
+    }
+
+    const target = pickAirflowTarget(g, rng, &to_buf) orelse return;
+    if (rng.below(20) == 0) {
+        g.components[target.component].placement.position_m.y = std.math.nan(f64);
+    }
+    const gain: f64 = if (rng.below(20) == 0) -1.0 else 1.0;
+    addAttachment(g, source, target.text, .airflow, gain);
+}
+
 fn addBadPaths(g: *Generated, rng: *Rng) void {
     if (rng.below(10) != 0) return;
     switch (rng.below(4)) {
@@ -435,8 +490,46 @@ fn generateRigidProbe(g: *Generated, rng: *Rng) void {
     }
 }
 
+/// A minimal valid airflow chain, independent of the many failures the broad generator can
+/// hit. This keeps generated flow supply nodes in the compiled-plan population.
+fn generateAirflowProbe(g: *Generated, rng: *Rng) void {
+    g.n_ext = 4;
+    g.externals[0] = .{
+        .name = "e0",
+        .dim = base.dim.speed,
+        .shape = .vec3,
+        .quantity = .velocity,
+        .frame = .body,
+    };
+    g.externals[1] = .{
+        .name = "e1",
+        .dim = base.dim.angular_rate,
+        .shape = .vec3,
+        .quantity = .angular_rate,
+        .frame = .body,
+    };
+    g.externals[2] = .{ .name = "e2", .dim = base.dim.density };
+    g.externals[3] = .{ .name = "e3", .dim = base.dim.speed };
+    g.components[0] = .{
+        .name = "c0",
+        .component = .{ .airflow = .{ .freestream = .{} } },
+        .placement = .{},
+    };
+    g.components[1] = .{ .name = "c1", .component = wingModel(rng), .placement = .{} };
+    g.n_comps = 2;
+    addConnection(g, "e0", "c0.velocity_body", 1.0);
+    addConnection(g, "e1", "c0.rate_body", 1.0);
+    addConnection(g, "e2", "c0.density", 1.0);
+    addConnection(g, "e3", "c0.speed_of_sound", 1.0);
+    addAttachment(g, "c0.airflow", "c1.airflow", .airflow, 1.0);
+}
+
 fn generate(g: *Generated, rng: *Rng) void {
     g.* = .{};
+    if (rng.below(16) == 0) {
+        generateAirflowProbe(g, rng);
+        return;
+    }
     if (rng.below(8) == 0) {
         generateRigidProbe(g, rng);
         return;
@@ -445,6 +538,7 @@ fn generate(g: *Generated, rng: *Rng) void {
     generateComponents(g, rng);
     wireInputs(g, rng);
     addRigidAttachments(g, rng);
+    addAirflowAttachments(g, rng);
     addBadPaths(g, rng);
 }
 

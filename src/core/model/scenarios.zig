@@ -21,6 +21,41 @@ const Workspace = plan_mod.Workspace;
 const test_plan_bytes = 256 * 1024;
 const test_ws_bytes = 8 * 1024;
 
+fn airflowSource() spec_mod.ComponentSpec {
+    return .{ .name = "flow", .component = .{ .airflow = .{ .freestream = .{} } } };
+}
+
+/// Every powered/glider scenario shares one body-frame field source.
+fn bodyAirflowWires() [4]spec_mod.ConnectionSpec {
+    return .{
+        .{ .from = "body.velocity_body", .to = "flow.velocity_body" },
+        .{ .from = "body.rate_body", .to = "flow.rate_body" },
+        .{ .from = "air.density", .to = "flow.density" },
+        .{ .from = "air.speed_of_sound", .to = "flow.speed_of_sound" },
+    };
+}
+
+fn airflowFrom(ws: *const Workspace, index: u16) base.Airflow {
+    const s = ws.signals[index..][0..8];
+    return .{
+        .origin = .{
+            .velocity = .{ .x = s[0], .y = s[1], .z = s[2] },
+            .density = s[3],
+            .speed_of_sound = s[4],
+        },
+        .rate = .{ .x = s[5], .y = s[6], .z = s[7] },
+    };
+}
+
+/// Reads the generated supply output that actually drives a component's airflow input.
+fn suppliedFlow(plan: *const Plan, ws: *const Workspace, name: []const u8) base.Airflow {
+    const node = &plan.nodes[plan.nodeIndex(name).?];
+    const sig = node.component.signature();
+    const port = sig.inputIndex("airflow").?;
+    const link = plan.links[node.inputs[port].first];
+    return airflowFrom(ws, link.source);
+}
+
 /// Gravity pulls a body down along its axis while air drag (a lift surface at zero angle of
 /// attack) resists. Drag depends on velocity, which is a state of the mass: a loop closed by
 /// dynamics, so it needs no algebraic solver.
@@ -310,7 +345,7 @@ test "random architectures of gains evaluate to the product of their gains" {
     }
 }
 
-/// A small 3D aircraft: two wings, one thruster, air, one airflow station per aero surface.
+/// A small 3D aircraft: two wings, one thruster and one shared airflow field source.
 /// Gravity is off so the test isolates the aerodynamic and propulsive forces.
 pub const aircraft = struct {
     pub const mass_kg = 2.0;
@@ -338,7 +373,7 @@ pub const aircraft = struct {
         } };
     }
 
-    pub fn components() [8]spec_mod.ComponentSpec {
+    pub fn components() [6]spec_mod.ComponentSpec {
         const left: spec_mod.Placement = .{ .position_m = .{ .y = 1.0 } };
         const right: spec_mod.Placement = .{ .position_m = .{ .y = -1.0 } };
         return .{
@@ -358,24 +393,15 @@ pub const aircraft = struct {
                     .speed_of_sound_ms = 340.0,
                 } } },
             },
-            .{
-                .name = "left_station",
-                .component = .{ .airflow = .{ .station = .{} } },
-                .placement = left,
-            },
+            airflowSource(),
             .{ .name = "left_wing", .component = .{ .wing = wingModel() }, .placement = left },
-            .{
-                .name = "right_station",
-                .component = .{ .airflow = .{ .station = .{} } },
-                .placement = right,
-            },
             .{ .name = "right_wing", .component = .{ .wing = wingModel() }, .placement = right },
-            .{ .name = "nose_station", .component = .{ .airflow = .{ .station = .{} } } },
             .{
                 .name = "motor",
                 .component = .{ .thruster = .{ .linear_decay = .{
                     .static_thrust_n = thrust_n,
                     .max_speed_ms = v_max_ms,
+                    .max_crossflow_ms = 10.0,
                 } } },
             },
         };
@@ -383,28 +409,17 @@ pub const aircraft = struct {
 
     pub const connections = [_]spec_mod.ConnectionSpec{
         .{ .from = "altitude", .to = "air.altitude" },
-        .{ .from = "body.velocity_body", .to = "left_station.velocity_body" },
-        .{ .from = "body.rate_body", .to = "left_station.rate_body" },
-        .{ .from = "body.velocity_body", .to = "right_station.velocity_body" },
-        .{ .from = "body.rate_body", .to = "right_station.rate_body" },
-        .{ .from = "body.velocity_body", .to = "nose_station.velocity_body" },
-        .{ .from = "body.rate_body", .to = "nose_station.rate_body" },
-        .{ .from = "left_station.alpha", .to = "left_wing.alpha" },
-        .{ .from = "left_station.beta", .to = "left_wing.beta" },
-        .{ .from = "left_station.airspeed", .to = "left_wing.airspeed" },
-        .{ .from = "right_station.alpha", .to = "right_wing.alpha" },
-        .{ .from = "right_station.beta", .to = "right_wing.beta" },
-        .{ .from = "right_station.airspeed", .to = "right_wing.airspeed" },
-        .{ .from = "air.density", .to = "left_wing.density" },
-        .{ .from = "air.density", .to = "right_wing.density" },
-        .{ .from = "nose_station.airspeed", .to = "motor.airspeed" },
+    } ++ bodyAirflowWires() ++ [_]spec_mod.ConnectionSpec{
         .{ .from = "throttle", .to = "motor.throttle" },
+        .{ .from = "flow.airflow", .to = "left_wing.airflow", .attachment = .airflow },
+        .{ .from = "flow.airflow", .to = "right_wing.airflow", .attachment = .airflow },
+        .{ .from = "flow.airflow", .to = "motor.airflow", .attachment = .airflow },
         .{ .from = "left_wing.wrench", .to = "body.mount", .attachment = .rigid },
         .{ .from = "right_wing.wrench", .to = "body.mount", .attachment = .rigid },
         .{ .from = "motor.wrench", .to = "body.mount", .attachment = .rigid },
     };
 
-    pub fn spec(comps: *const [8]spec_mod.ComponentSpec) Spec {
+    pub fn spec(comps: *const [6]spec_mod.ComponentSpec) Spec {
         return .{ .components = comps, .externals = &externals, .connections = &connections };
     }
 
@@ -412,6 +427,7 @@ pub const aircraft = struct {
 
     pub fn forcesAt(throttle: f64) forces {
         const speed = velocity.norm();
+        const axial = velocity.x; // the thruster sits on the body axis
         const alpha = std.math.atan2(velocity.z, velocity.x);
         const q_s = 0.5 * density * speed * speed * area_m2;
         const cl = 5.0 * alpha;
@@ -419,7 +435,7 @@ pub const aircraft = struct {
         return .{
             .lift = q_s * cl,
             .drag = q_s * cd,
-            .thrust = throttle * thrust_n * @max(0.0, 1.0 - speed / v_max_ms),
+            .thrust = throttle * thrust_n * @max(0.0, 1.0 - axial / v_max_ms),
         };
     }
 };
@@ -432,7 +448,7 @@ test "a 3D aircraft: local airflow drives wings whose forces reach the body" {
     const plan = try compileOrFail(&aircraft.spec(&comps), &plan_storage, &diag);
     const ws = Workspace.into(plan, &ws_storage);
 
-    try std.testing.expectEqual(@as(u16, 11), plan.n_nodes);
+    try std.testing.expectEqual(@as(u16, 12), plan.n_nodes);
     try std.testing.expectEqual(@as(u16, 13), plan.n_states);
 
     var x: [13]f64 = undefined;
@@ -442,28 +458,16 @@ test "a 3D aircraft: local airflow drives wings whose forces reach the body" {
     const validity = plan.rhs(&x, &externals, ws, &dx);
     try std.testing.expectEqual(base.Validity.valid, validity);
 
-    // Both stations see the same flow, and the wing at each station consumes it.
+    // One field is supplied locally to every consumer; each sees the same undisturbed flow.
     const alpha = std.math.atan2(aircraft.velocity.z, aircraft.velocity.x);
     const speed = aircraft.velocity.norm();
-    const alpha_stations = [_][]const u8{
-        "left_station.alpha",
-        "right_station.alpha",
-        "nose_station.alpha",
-    };
-    for (alpha_stations) |name| {
-        try std.testing.expectApproxEqAbs(alpha, ws.signals[plan.signalIndex(name).?], 1e-12);
-    }
-    const beta_stations = [_][]const u8{
-        "left_station.beta",
-        "right_station.beta",
-        "nose_station.beta",
-    };
-    for (beta_stations) |name| {
-        const beta = ws.signals[plan.signalIndex(name).?];
-        try std.testing.expectApproxEqAbs(@as(f64, 0.0), beta, 1e-12);
-    }
-    for ([_][]const u8{ "left_station.airspeed", "right_station.airspeed" }) |name| {
-        try std.testing.expectApproxEqAbs(speed, ws.signals[plan.signalIndex(name).?], 1e-12);
+    for ([_][]const u8{ "left_wing", "right_wing", "motor" }) |name| {
+        const field = suppliedFlow(plan, ws, name);
+        const flow: base.Flow = .{ .velocity = field.origin.velocity };
+        try std.testing.expectApproxEqAbs(alpha, flow.alpha(), 1e-12);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), flow.beta(), 1e-12);
+        try std.testing.expectApproxEqAbs(speed, flow.airspeed(), 1e-12);
+        try std.testing.expectApproxEqAbs(aircraft.density, field.origin.density, 1e-12);
     }
 
     const f = aircraft.forcesAt(1.0);
@@ -561,7 +565,7 @@ pub const trim_aircraft = struct {
         } };
     }
 
-    pub fn components() [8]spec_mod.ComponentSpec {
+    pub fn components() [6]spec_mod.ComponentSpec {
         const left: spec_mod.Placement = .{ .position_m = .{ .y = 1.0 } };
         const right: spec_mod.Placement = .{ .position_m = .{ .y = -1.0 } };
         return .{
@@ -576,24 +580,15 @@ pub const trim_aircraft = struct {
                     .speed_of_sound_ms = 340.0,
                 } } },
             },
-            .{
-                .name = "left_station",
-                .component = .{ .airflow = .{ .station = .{} } },
-                .placement = left,
-            },
+            airflowSource(),
             .{ .name = "left_wing", .component = .{ .wing = wingModel() }, .placement = left },
-            .{
-                .name = "right_station",
-                .component = .{ .airflow = .{ .station = .{} } },
-                .placement = right,
-            },
             .{ .name = "right_wing", .component = .{ .wing = wingModel() }, .placement = right },
-            .{ .name = "nose_station", .component = .{ .airflow = .{ .station = .{} } } },
             .{
                 .name = "motor",
                 .component = .{ .thruster = .{ .linear_decay = .{
                     .static_thrust_n = static_thrust_n,
                     .max_speed_ms = max_speed_ms,
+                    .max_crossflow_ms = 10.0,
                 } } },
             },
         };
@@ -601,28 +596,17 @@ pub const trim_aircraft = struct {
 
     pub const connections = [_]spec_mod.ConnectionSpec{
         .{ .from = "altitude", .to = "air.altitude" },
-        .{ .from = "body.velocity_body", .to = "left_station.velocity_body" },
-        .{ .from = "body.rate_body", .to = "left_station.rate_body" },
-        .{ .from = "body.velocity_body", .to = "right_station.velocity_body" },
-        .{ .from = "body.rate_body", .to = "right_station.rate_body" },
-        .{ .from = "body.velocity_body", .to = "nose_station.velocity_body" },
-        .{ .from = "body.rate_body", .to = "nose_station.rate_body" },
-        .{ .from = "left_station.alpha", .to = "left_wing.alpha" },
-        .{ .from = "left_station.beta", .to = "left_wing.beta" },
-        .{ .from = "left_station.airspeed", .to = "left_wing.airspeed" },
-        .{ .from = "right_station.alpha", .to = "right_wing.alpha" },
-        .{ .from = "right_station.beta", .to = "right_wing.beta" },
-        .{ .from = "right_station.airspeed", .to = "right_wing.airspeed" },
-        .{ .from = "air.density", .to = "left_wing.density" },
-        .{ .from = "air.density", .to = "right_wing.density" },
-        .{ .from = "nose_station.airspeed", .to = "motor.airspeed" },
+    } ++ bodyAirflowWires() ++ [_]spec_mod.ConnectionSpec{
         .{ .from = "throttle", .to = "motor.throttle" },
+        .{ .from = "flow.airflow", .to = "left_wing.airflow", .attachment = .airflow },
+        .{ .from = "flow.airflow", .to = "right_wing.airflow", .attachment = .airflow },
+        .{ .from = "flow.airflow", .to = "motor.airflow", .attachment = .airflow },
         .{ .from = "left_wing.wrench", .to = "body.mount", .attachment = .rigid },
         .{ .from = "right_wing.wrench", .to = "body.mount", .attachment = .rigid },
         .{ .from = "motor.wrench", .to = "body.mount", .attachment = .rigid },
     };
 
-    pub fn spec(comps: *const [8]spec_mod.ComponentSpec) Spec {
+    pub fn spec(comps: *const [6]spec_mod.ComponentSpec) Spec {
         return .{ .components = comps, .externals = &externals, .connections = &connections };
     }
 
@@ -637,7 +621,7 @@ pub const trim_aircraft = struct {
         return .{
             .lift = wingLift(alpha, speed_ms),
             .drag = wingDrag(alpha, speed_ms),
-            .thrust = thrust(throttle, speed_ms),
+            .thrust = thrust(throttle, axialSpeed(alpha, speed_ms)),
         };
     }
 
@@ -653,9 +637,14 @@ pub const trim_aircraft = struct {
         return 0.5 * density * airspeed_ms * airspeed_ms * area_m2 * cd;
     }
 
-    /// Available thrust at a throttle setting and airspeed.
-    pub fn thrust(throttle: f64, airspeed_ms: f64) f64 {
-        return throttle * static_thrust_n * (1.0 - airspeed_ms / max_speed_ms);
+    /// Axial component of the body-frame velocity for a flight path at `alpha`.
+    pub fn axialSpeed(alpha: f64, airspeed_ms: f64) f64 {
+        return airspeed_ms * @cos(alpha);
+    }
+
+    /// Available thrust at a throttle setting and axial speed.
+    pub fn thrust(throttle: f64, axial_ms: f64) f64 {
+        return throttle * static_thrust_n * (1.0 - axial_ms / max_speed_ms);
     }
 
     /// Body-frame velocity derivatives when pitch equals alpha and rate is zero.
@@ -697,7 +686,7 @@ pub const glider = struct {
         } };
     }
 
-    pub fn components() [6]spec_mod.ComponentSpec {
+    pub fn components() [5]spec_mod.ComponentSpec {
         const left: spec_mod.Placement = .{ .position_m = .{ .y = 1.0 } };
         const right: spec_mod.Placement = .{ .position_m = .{ .y = -1.0 } };
         return .{
@@ -712,40 +701,22 @@ pub const glider = struct {
                     .speed_of_sound_ms = 340.0,
                 } } },
             },
-            .{
-                .name = "left_station",
-                .component = .{ .airflow = .{ .station = .{} } },
-                .placement = left,
-            },
+            airflowSource(),
             .{ .name = "left_wing", .component = .{ .wing = wingModel() }, .placement = left },
-            .{
-                .name = "right_station",
-                .component = .{ .airflow = .{ .station = .{} } },
-                .placement = right,
-            },
             .{ .name = "right_wing", .component = .{ .wing = wingModel() }, .placement = right },
         };
     }
 
     pub const connections = [_]spec_mod.ConnectionSpec{
         .{ .from = "altitude", .to = "air.altitude" },
-        .{ .from = "body.velocity_body", .to = "left_station.velocity_body" },
-        .{ .from = "body.rate_body", .to = "left_station.rate_body" },
-        .{ .from = "body.velocity_body", .to = "right_station.velocity_body" },
-        .{ .from = "body.rate_body", .to = "right_station.rate_body" },
-        .{ .from = "left_station.alpha", .to = "left_wing.alpha" },
-        .{ .from = "left_station.beta", .to = "left_wing.beta" },
-        .{ .from = "left_station.airspeed", .to = "left_wing.airspeed" },
-        .{ .from = "right_station.alpha", .to = "right_wing.alpha" },
-        .{ .from = "right_station.beta", .to = "right_wing.beta" },
-        .{ .from = "right_station.airspeed", .to = "right_wing.airspeed" },
-        .{ .from = "air.density", .to = "left_wing.density" },
-        .{ .from = "air.density", .to = "right_wing.density" },
+    } ++ bodyAirflowWires() ++ [_]spec_mod.ConnectionSpec{
+        .{ .from = "flow.airflow", .to = "left_wing.airflow", .attachment = .airflow },
+        .{ .from = "flow.airflow", .to = "right_wing.airflow", .attachment = .airflow },
         .{ .from = "left_wing.wrench", .to = "body.mount", .attachment = .rigid },
         .{ .from = "right_wing.wrench", .to = "body.mount", .attachment = .rigid },
     };
 
-    pub fn spec(comps: *const [6]spec_mod.ComponentSpec) Spec {
+    pub fn spec(comps: *const [5]spec_mod.ComponentSpec) Spec {
         return .{ .components = comps, .externals = &externals, .connections = &connections };
     }
 

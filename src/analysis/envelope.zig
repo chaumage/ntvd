@@ -304,7 +304,7 @@ test "a powered aircraft's maximum is thrust-limited" {
 
     const drag = 2.0 * powered.wingDrag(alpha, point.v_max);
     const required = drag + powered.mass_kg * powered.gravity_m_s2 * @sin(alpha);
-    const available = powered.thrust(throttle, point.v_max);
+    const available = powered.thrust(throttle, powered.axialSpeed(alpha, point.v_max));
     try std.testing.expectApproxEqRel(required, available, 1e-8);
 }
 

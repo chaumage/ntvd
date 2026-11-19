@@ -179,7 +179,7 @@ pub const Plan = struct {
             @memset(out, 0.0);
             return .invalid;
         }
-        const ctx: contract.Context = .{ .placement = node.placement };
+        const ctx: contract.Context = .{};
         const v = node.component.outputs(xs, u[0..n_in], out, ctx);
         if (!allFinite(out)) {
             @memset(out, 0.0);
@@ -205,7 +205,7 @@ pub const Plan = struct {
             @memset(d, 0.0);
             return .invalid;
         }
-        const v = node.component.derivatives(xs, u[0..n_in], d, .{ .placement = node.placement });
+        const v = node.component.derivatives(xs, u[0..n_in], d, .{});
         if (!allFinite(d)) {
             @memset(d, 0.0);
             return .invalid;

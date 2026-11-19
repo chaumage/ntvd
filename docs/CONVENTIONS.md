@@ -25,26 +25,33 @@ ones are:
 - **Wing / lifting surface:** `x` chordwise forward, `y` spanwise right, `z` normal down.
   Positive angle of attack gives lift along local `-z`; positive drag is along local `-x`;
   positive sideslip gives side force along local `+y`.
-- **Thruster:** `x` along the thrust axis, positive forward.
-- **Airflow station:** reports the flow in the local axes of its placement. Positive angle of
-  attack means the local velocity points along `+z`; positive sideslip means it points along
-  `+y`. Pair an airflow station with every aero surface that consumes it, using the **same
-  placement** on both. The compiler cannot check that agreement: a different placement silently
-  describes a different station.
+- **Thruster:** `x` along the thrust axis, positive forward. It consumes the same local airflow
+  field as a wing; axial flow drives a local wrench along `+x` with an optional local moment.
+- **Airflow source:** a body-frame field at the vehicle origin: velocity `v`, body rate `omega`,
+  density and sound speed. It has no placement. The compiler supplies a local copy to each
+  consumer, so a model never resolves body motion itself.
 
-The local flow at a station placed at `r` with body-to-local rotation `R`, for body velocity `v`
-and body rate `omega`, is
+For a field source at the body origin and a consumer placed at `r` with body-to-local rotation
+`R`, the compiler-inserted `flow_supply` node computes
 
 ```
-v_local  = R^T (v + omega x r)
-alpha    = atan2(v_local.z, v_local.x)
-beta     = atan2(v_local.y, sqrt(v_local.x^2 + v_local.z^2))
-airspeed = |v_local|
+v_local    = R^T (v + omega x r)
+rate_local = R^T omega
 ```
 
-The rate term `omega x r` is applied inside the `airflow` kind. The generic cross-frame velocity
-transform still refuses a local destination; use `airflow` rather than wiring a velocity into a
-local port.
+A model samples the supplied field at any local point `p`:
+
+```
+v(p)     = v_local + rate_local x p
+alpha    = atan2(v(p).z, v(p).x)
+beta     = atan2(v(p).y, hypot(v(p).x, v(p).z))
+airspeed = |v(p)|
+```
+
+Wire a body-frame field output to a local-field input with `.attachment = .airflow`; the
+compiler inserts `flow_supply` using the **target** component's placement. A plain cross-frame
+field wire is rejected, and the attachment gain must be `1.0`. The generic vector transform
+still refuses a local destination because velocity alone cannot carry the `omega x r` shift.
 
 ## 2. Placements
 
@@ -76,13 +83,13 @@ M_body = R · M_local + r_body × F_body
 
 Each row is an invariant. Geometric and rigid-body rows are pinned today by tests in
 `src/core/base/geometry.zig`, `src/core/components/body.zig` and `src/core/model/compile.zig`;
-aerodynamic rows are pinned by tests in `src/core/components/airflow.zig` and
-`src/core/components/wing.zig`.
+aerodynamic rows are pinned by tests in `src/core/base/airflow.zig`,
+`src/core/components/flow_supply.zig` and `src/core/components/wing.zig`.
 
 | Operation | Expected result | Pinned by |
 |---|---|---|
-| local velocity along `+z` at a station | positive `alpha` | `airflow: positive signs follow the local axes` |
-| local velocity along `+y` at a station | positive `beta` | `airflow: positive signs follow the local axes` |
+| sampled velocity along local `+z` | positive `alpha` | `base airflow: flow angles follow the documented signs` |
+| sampled velocity along local `+y` | positive `beta` | `base airflow: flow angles follow the documented signs` |
 | positive `alpha` on a wing | lift along local `-z` | `wing: positive alpha lifts along local -z and drags along local -x` |
 | positive `beta` on a wing | side force along local `+y` | `wing: positive beta gives a side force along local +y` |
 | positive roll rate `p` | right wing down | `Quat: positive body rates match the sign table` |
@@ -117,7 +124,23 @@ A component is attached to the vehicle with **one** connection:
 - The connection `gain` is dimensionless and applies to the whole wrench; normally `1.0`.
   Reverse a sign in the component's local vectors, not in the attachment.
 
-## 6. Body dynamics
+## 6. Airflow attachment
+
+Every airflow-interacting kind has the same interface: a local `airflow` input and a local
+`wrench` output. One body-frame source can feed many consumers:
+
+```zig
+.{ .from = "flow.airflow", .to = "wing.airflow", .attachment = .airflow },
+.{ .from = "flow.airflow", .to = "motor.airflow", .attachment = .airflow },
+```
+
+- The source must be a body-frame field output; the target must be a local-frame field input.
+- The compiler generates one `flow_supply` node per consumer with the target's placement. It is
+  ordinary and inspectable as `__x_<n>`; the source field is unchanged and can be shared.
+- The gain must be `1.0`: rotating and shifting a field is not a scalar scaling operation.
+- A model may add probe points inside its own frame without changing its ports or wiring.
+
+## 7. Body dynamics
 
 A plan has at most one six-degree-of-freedom body. Its state order is velocity, rate, position,
 attitude:
@@ -141,11 +164,11 @@ attitude_dot = ½ attitude · (0, ω)
 - `gravity_m_s2` defaults to `g0` and zero disables gravity. Only principal moments of inertia
   are modelled; products of inertia are a future extension.
 - Acceleration transforms are refused entirely; the generic cross-frame velocity transform still
-  refuses a local frame. Use the `airflow` kind, which applies the rate shift `omega x r` at its
-  own placement. Pure rotations between world and body and the static placement transform of §2
-  are all the graph applies.
+  refuses a local frame. Use the `airflow` source and an `.airflow` attachment (§6), whose
+  generated supply node applies the rate shift `omega x r`. Pure rotations between world and
+  body and the static placement transform of §2 are all the graph applies.
 
-## 7. Reserved identifiers
+## 8. Reserved identifiers
 
 - Generated nodes are named `__x_<n>`. User components and externals may not use the `__x_`
   prefix.

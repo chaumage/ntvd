@@ -25,8 +25,8 @@ different parameters. Say it is called `swept_linear`.
 2. Add it as a variant of the kind's `Model` union, and a branch in `validate`/`outputs`
    (the `inline else` already covers it).
 3. Document at the top of the file: the local frame's axes, the equations, the validity
-   range, and what is returned outside it. The compiler supplies the component's placement
-   through `ctx`; the kind states its axes and parameters in that local frame.
+   range, and what is returned outside it. The kind works only in that frame. The compiler
+   resolves placements into generated nodes; `contract.Context` carries no placement.
 4. Tests, in the same file:
    - a hand-calculated case (arithmetic in a comment)
    - the scaling/monotonicity property that physics demands
@@ -65,17 +65,15 @@ Example: `hull_resistance` (speed, density -> drag).
        // pub fn derivatives(...)  only if State has fields
    };
    ```
-   Every field of `In`, `Out` and `State` must be `f64`, `Vec3`, `Quat` or `Wrench` and
-   must appear in the matching table; the compiler tells you precisely what is missing.
-   Use `contract.vec3(dim, quantity, frame)`, `contract.quat(frame)` and
-   `contract.wrench(frame)` for wide ports: the shape is derived from the field type and
+   Every field of `In`, `Out` and `State` must be `f64`, `Vec3`, `Quat`, `Wrench` or `Airflow`
+   and must appear in the matching table; the compiler tells you precisely what is missing.
+   Use `contract.vec3(dim, quantity, frame)`, `contract.quat(frame)`, `contract.wrench(frame)`
+   and `contract.airflow(frame)` for wide ports: the shape is derived from the field type and
    checked against the declared one. Mark inputs that add up (forces) with
    `.in_sum = .{ .force = true }`.
-   `outputs` and `derivatives` take a `contract.Context` as their last argument. It carries
-   the placement the compiler resolved for this component (its local frame's position and
-   orientation in the body frame); a kind that works purely in its own frame ignores it.
-   A kind that reads a world or body-frame signal is wired through generated transform nodes,
-   not by doing frame math itself.
+   `outputs` and `derivatives` take an empty `contract.Context` as their last argument.
+   Frame resolution belongs to generated nodes: cross-frame vectors use `frame_transform`,
+   local airflow uses `flow_supply`, and local wrenches use the rigid mount transform.
 2. Register it in `src/core/components/registry.zig` (one import, one union field) and in
    `src/core/components/root.zig`. The compiler then points at every place that must learn about
    it, and `assertKind` checks the contract at compile time.
@@ -101,31 +99,38 @@ vehicle-level position into them.
 
 The author supplies `ComponentSpec.placement` once per instance: `position_m` is the origin of
 the local frame in the body frame, and `attitude_rad` is its intrinsic Z-Y-X orientation
-relative to the body. The compiler resolves it into `contract.Context.placement`, which `outputs`
-receives. There is no second place to write a position or an orientation. Components that
-consume a station's flow must be given the **same placement** as that station; the compiler
-cannot detect a mismatch, so pin it in a scenario test.
+relative to the body. There is no second place to write a position or an orientation, and no
+placement in the component's own parameters or context.
 
-Never write frame math inside a kind. A connection whose source and target frames differ is
-lowered to a generated `frame_transform` node, which is an ordinary node in the plan. The
-exception is a rigid attachment: the compiler derives the mount transform from the source's
-placement for a `.rigid` wire to `body.mount`.
+Never write frame math inside a kind:
+
+- a cross-frame `vec3` wire lowers to a generated `frame_transform` node;
+- a `.rigid` wire from a local `wrench` to `body.mount` lowers to that mount transform;
+- a body-frame field wired with `.attachment = .airflow` lowers to a generated `flow_supply`
+  node placed at the target.
+
+All three generated nodes are ordinary, inspectable nodes in the plan.
 
 ## E. Output vectors, not world coordinates
 
 A kind reports physical quantities in its declared frame, never a global position. Use
-`contract.vec3(dim, quantity, frame)` and `contract.wrench(frame)` for wide ports; the shape
-comes from the field type (`Vec3`, `Quat`, `Wrench`) and is checked against the declaration.
-Body state enters only through the `body` kind, and world conditions enter as externals. An
-`airflow` station, for example, takes body-frame velocity and rate and reports local `alpha`,
-`beta` and `airspeed`; a `wing` takes those scalars and outputs a **local** `wrench`. Neither
-knows where the aircraft is pointed.
+`contract.vec3(dim, quantity, frame)`, `contract.wrench(frame)` and `contract.airflow(frame)`
+for wide ports; the shape comes from the field type (`Vec3`, `Quat`, `Wrench`, `Airflow`) and is
+checked against the declaration. Body state enters only through the `body` kind, and world
+conditions enter as externals. The framework supplies local airflow through a generated field
+supply; a kind samples that field in its own frame and derives what it needs.
+
+Every airflow-interacting kind has the same shape: `local airflow in -> local wrench out`.
+A `wing` and a `thruster` differ only in how they turn a sampled `Flow` into a wrench. Do not add
+scalar mirrors next to a wrench output, and do not recompute local flow from placement or body
+state. All elements are 3D by default: a 1D or 2D study fixes the unwanted velocity, rate or
+parameter components to zero in the same 3D model.
 
 To deliver a force to the vehicle, wire the local wrench to `body.mount` once with
 `.attachment = .rigid`. The compiler inserts the rotation and the `r × F` moment. A `vec3`
-cross-frame signal uses a plain `.signal` wire and is rotated automatically; note that velocity
+cross-frame signal uses a plain `.signal` wire and is rotated automatically; velocity
 transforms involving a local frame are rejected because they need the `ω × r` rate shift, which
-an `airflow` station handles instead.
+the `.airflow` attachment handles.
 
 ## Checklist before merging
 
@@ -135,6 +140,9 @@ an `airflow` station handles instead.
       outside it
 - [ ] no allocation, no recursion, every loop bounded
 - [ ] names avoid the `__x_` prefix, which is reserved for generated transform nodes
-- [ ] local axes and the placement rule are documented, with a test for a shared station
+- [ ] local axes and the placement rule are documented, with a test for a supplied field at an
+      offset placement
 - [ ] wide ports declare a frame and output local vectors, not world coordinates
+- [ ] airflow arrives as one field port and is sampled in the component's local frame
+- [ ] no scalar mirrors next to a wrench output
 - [ ] a bug found along the way has its own test

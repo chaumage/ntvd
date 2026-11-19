@@ -17,6 +17,7 @@ const contract = @import("contract.zig");
 pub const air = @import("air.zig");
 pub const airflow = @import("airflow.zig");
 pub const body = @import("body.zig");
+pub const flow_supply = @import("flow_supply.zig");
 pub const frame_transform = @import("frame_transform.zig");
 pub const gain = @import("gain.zig");
 pub const lift_surface = @import("lift_surface.zig");
@@ -29,6 +30,7 @@ pub const Component = union(enum) {
     air: air.Model,
     airflow: airflow.Model,
     body: body.Model,
+    flow_supply: flow_supply.Model,
     frame_transform: frame_transform.Model,
     gain: gain.Model,
     lift_surface: lift_surface.Model,
@@ -119,13 +121,22 @@ test "flat evaluation through the union matches the typed model" {
     const model: thruster.Model = .{ .linear_decay = .{
         .static_thrust_n = 40.0,
         .max_speed_ms = 60.0,
+        .max_crossflow_ms = 5.0,
     } };
     const c: Component = .{ .thruster = model };
-    var y: [7]f64 = undefined;
-    const v = c.outputs(&.{}, &.{ 12.0, 0.5 }, &y, .{});
-    const typed = model.outputs(.{}, .{ .airspeed = 12.0, .throttle = 0.5 }, .{});
-    try std.testing.expectEqual(typed.value.thrust, y[0]);
-    try std.testing.expectEqual(typed.value.thrust, y[1]);
+    var y: [6]f64 = undefined;
+    const u = [_]f64{ 12.0, 0.0, 0.0, 1.225, 340.0, 0.0, 0.0, 0.0, 0.5 };
+    const v = c.outputs(&.{}, &u, &y, .{});
+    const typed = model.outputs(.{}, .{
+        .airflow = .{ .origin = .{ .velocity = .{ .x = 12.0 } } },
+        .throttle = 0.5,
+    }, .{});
+    try std.testing.expectEqual(typed.value.wrench.force.x, y[0]);
+    try std.testing.expectEqual(typed.value.wrench.force.y, y[1]);
+    try std.testing.expectEqual(typed.value.wrench.force.z, y[2]);
+    try std.testing.expectEqual(typed.value.wrench.moment.x, y[3]);
+    try std.testing.expectEqual(typed.value.wrench.moment.y, y[4]);
+    try std.testing.expectEqual(typed.value.wrench.moment.z, y[5]);
     try std.testing.expectEqual(typed.validity, v);
 }
 

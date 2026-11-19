@@ -102,16 +102,6 @@ test "load groups a force and a moment into a local wrench" {
     try std.testing.expectEqual(base.Validity.valid, r.validity);
 }
 
-test "load ignores its placement" {
-    const m: Model = .{ .point = .{} };
-    const u: Model.In = .{ .force = .{ .z = 1.0 } };
-    const placement: contract.Context = .{ .placement = .{
-        .position = .{ .x = 3.0 },
-        .orientation = base.Quat.fromEuler(0.1, 0.2, 0.3),
-    } };
-    try std.testing.expectEqual(m.outputs(.{}, u, .{}).value, m.outputs(.{}, u, placement).value);
-}
-
 test "load honors the component contract" {
     contract.assertKind(Model);
     const m: Model = .{ .point = .{} };

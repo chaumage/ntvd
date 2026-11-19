@@ -110,5 +110,8 @@ modules it is given in `build.zig`. The same rule is reserved for the planned la
 Early. The skeleton is complete and tested end to end; the physics library is small. See the
 roadmap in `docs/DESIGN.md` for what exists and what is next (mission analysis, optimizer, file
 formats, more components). Trim and directional envelope are available; algebraic loops are
-still rejected by the compiler. The fuzzer covers the 3D placement and frame rules, and the
-style checker protects the compiler's reserved generated-node name prefix.
+still rejected by the compiler. The wing and thruster are 3D by default: one local airflow field
+in, one local wrench out, with the framework supplying that field at each component's placement.
+A 1D study fixes parameters in the same 3D model. The fuzzer covers the 3D placement, frame and
+airflow-supply rules, and the style checker protects the compiler's reserved generated-node
+name prefix.

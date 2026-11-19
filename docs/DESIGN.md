@@ -106,9 +106,11 @@ A port type is a `Shape` (how many flat slots it occupies), a physical `Dim`, a 
 | `vec3`   | 3     | `Vec3`     | `.velocity`, `.force`   | implied by quantity |
 | `quat`   | 4     | `Quat`     | `.quaternion`           | none                |
 | `wrench` | 6     | `Wrench`   | `.wrench`               | force + moment      |
+| `airflow` | 8    | `Airflow`  | `.airflow`              | velocity, density, sound speed, rate |
 
 The shape is derived from the field type; the other properties are authored with helpers:
-`scalar(dim.speed)`, `vec3(dim.force, .force, .body)`, `quat(.body)`, `wrench(.local)`.
+`scalar(dim.speed)`, `vec3(dim.force, .force, .body)`, `quat(.body)`, `wrench(.local)`,
+`airflow(.local)`.
 A scalar has no frame; every wide port must name one. A physical vector quantity fixes its
 dimension, so a `velocity` port cannot be declared in metres. The compiler rejects a
 connection whose ports disagree on shape, quantity, frame or dimension.
@@ -133,7 +135,11 @@ actuators are all more states and more ports on the same contract.
 finite input, deterministic, and no dependence on inputs when `feedthrough = false`).
 
 Input ports are either `single` (exactly one source) or `sum` (any number, added; used for
-forces so that every contribution is wired explicitly with its sign).
+forces so that every contribution is wired explicitly with its sign). Every element is 3D by
+default, and every airflow-interacting kind exposes the same interface: one local airflow field
+in, one local wrench out. A model samples the supplied field at points in its own frame; adding
+a spanwise probe changes no port or wire. A 1D or 2D study fixes parameters in the same 3D
+model, never a separate kind. Scalar mirrors are not ports next to a wrench.
 
 ### D4. Spec -> compile -> Plan
 
@@ -151,6 +157,12 @@ a generated `frame_transform` node that rotates the vector into the destination 
 node is an ordinary component with a reserved name (`__x_<n>`), so it inherits evaluation,
 validity and ordering. A `scalar` has no frame and cannot cross one. A world-frame transform
 reads the designated body's `attitude`; if the plan has no such body, compilation fails.
+
+One body-frame `airflow` source may feed many consumers through `.attachment = .airflow`.
+Compile inserts a generated `flow_supply` node per consumer, configured with the target's
+placement: it rotates the origin velocity and rate into the local frame and adds `omega x r`.
+The source is unchanged and shareable; plain cross-frame field wires and non-unit gains are
+rejected. Models therefore receive local airflow and never read placement or body state.
 
 A rigidly attached component is one `.rigid` wire from its local `wrench` output to the
 designated body's `mount` input. Compile generates a single mount node
@@ -248,7 +260,7 @@ an external that an analysis solves for.
 | Newton | `src/core/solve/newton.zig` | linear and nonlinear roots, singular/bounded/divergent probes, step limit, bit-identical determinism |
 | Trim | `src/analysis/trim.zig` | level-flight lift/thrust balance, flight-condition binding, validity propagation, determinism |
 | Envelope | `src/analysis/envelope.zig` | glider terminal speed, thrust and lift limits, sweep symmetry, bit-reproducible ordering |
-| Fuzz | `test/fuzz_model.zig` | random valid and invalid architectures: compile never crashes, plans are sound, evaluation is total; generates placements, vector/wrench ports, cross-frame and rigid wires, and checks that its generator reaches every reachable error class |
+| Fuzz | `test/fuzz_model.zig` | random valid and invalid architectures: compile never crashes, plans are sound, evaluation is total; generates placements, vector/wrench/airflow ports, cross-frame, rigid and airflow wires, and checks that its generator reaches every reachable error class |
 | Style | `test/tidy.zig` | the rules in `TIGER_STYLE.md`, including the reserved `__x_` generated-node prefix |
 
 The fuzzer has run 800 000 random architectures across several seeds in ReleaseSafe
@@ -259,15 +271,16 @@ as defensive checks in `compile.zig`.
 
 ## 6. Status and roadmap
 
-Done: base layer; component contract with dynamics and fidelity variants; ten kinds
-(`air`, `airflow`, `body`, `frame_transform`, `gain`, `lift_surface`, `load`, `point_mass`,
-`thruster`, `wing`); spec/compile/plan; RK4 integration; fuzzer; style checker; frame/placement
-conventions and geometry primitives (`Vec3`, `Quat`, `Rotation`); placements in the spec, a
-component `Context`, generated cross-frame vector transforms, and single-wire rigid attachment
-(Phase 3); the 6-DOF body with Newton-Euler dynamics, gravity, quaternion kinematics and
-post-step normalization (Phase 4); local-frame aero with `airflow` stations, `wing` linear and
-polar-table models, and thruster wrenches for rigid attachment (Phase 5); a damped Newton
-solver and reduced level-flight trim (Phase 6); directional envelope with a glider terminal-velocity
+Done: base layer; component contract with dynamics and fidelity variants; eleven kinds
+(`air`, `airflow`, `body`, `flow_supply`, `frame_transform`, `gain`, `lift_surface`, `load`,
+`point_mass`, `thruster`, `wing`); spec/compile/plan; RK4 integration; fuzzer; style checker;
+frame/placement conventions and geometry primitives (`Vec3`, `Quat`, `Rotation`); placements in
+the spec, generated cross-frame vector and airflow supply transforms, and single-wire rigid
+attachment (Phase 3); the 6-DOF body with Newton-Euler dynamics, gravity, quaternion kinematics
+and post-step normalization (Phase 4); field-supplied local airflow, `wing` linear and
+polar-table models that sample it, and a 3D thruster with a uniform local-airflow-to-wrench
+interface (Phase 5);
+a damped Newton solver and reduced level-flight trim (Phase 6); directional envelope with a glider terminal-velocity
 case, thrust/lift limits and a deterministic sweep driver (Phase 7); a fuzzer that generates
 placements, frames and rigid attachments and asserts error-class coverage, plus a style rule that
 protects the generated-node name prefix and the recorded architecture verdict (Phase 8).
@@ -292,12 +305,13 @@ Next, roughly in order:
 ## 7. Known limitations
 
 - The 6-DOF body models principal inertia only (no products of inertia). The generic
-  cross-frame velocity transform still refuses a local destination; local flow comes from an
-  `airflow` station, which applies the rate shift `ω × r`. `point_mass` remains the
-  one-dimensional sizing kind.
+  cross-frame velocity transform still refuses a local destination; local flow comes from a
+  generated `flow_supply` node, which applies the rate shift `ω × r` at the consumer's
+  placement. `lift_surface` remains the one-dimensional sizing kind. `wing` and `thruster` are
+  wrench-only; new airflow kinds should follow the same interface.
 - A `wing` has no intrinsic pitching moment: `wrench.moment` is zero. A measured moment model
-  is a future extension. An airflow station and the surface it feeds must be given the same
-  placement; the compiler cannot check that agreement.
+  is a future extension. Flow sampling is currently uniform at the field rate; non-uniform
+  atmospheric fields are not modelled.
 - The set of kinds is closed (a tagged union): adding one means editing `registry.zig`.
   Third-party kinds would need a separate C-ABI variant.
 - Time integration is fixed-step explicit RK4 with externals held constant over a step. Stiff

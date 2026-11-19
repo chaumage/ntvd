@@ -5,9 +5,9 @@
 //! what is wrong.
 //!
 //! Wiring is written with paths:
-//!   "wing.drag"  output port `drag` of the component named `wing`
-//!   "wing.alpha" input port `alpha` of the component named `wing`
-//!   "altitude"   an external signal (no dot), driven from outside the model
+//!   "wing.wrench"   output port `wrench` of the component named `wing`
+//!   "wing.airflow"  input port `airflow` of the component named `wing`
+//!   "altitude"      an external signal (no dot), driven from outside the model
 //!
 //! Swapping a model for a better one means replacing the `component` value of one entry;
 //! the connections do not change.
@@ -56,6 +56,9 @@ pub const Attachment = enum {
     /// A rigid attachment of the source component to the vehicle: a wrench delivered to the
     /// body's mount point and translated by the source's placement.
     rigid,
+    /// A shared airflow field delivered to a component's local frame. The compiler inserts a
+    /// supply node using the target's placement; the model never resolves body motion itself.
+    airflow,
 };
 
 pub const ConnectionSpec = struct {

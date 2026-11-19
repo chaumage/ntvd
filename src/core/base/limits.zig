@@ -10,8 +10,8 @@ const std = @import("std");
 /// Inputs, outputs or states of one single component. Stored as a `u8` count per node.
 pub const max_ports: u32 = 16;
 
-/// Slots of one wide port (a wrench is force + moment = 6).
-pub const max_slots_per_port: u32 = 6;
+/// Slots of one wide port (a wrench is force + moment = 6, an airflow field is 8).
+pub const max_slots_per_port: u32 = 8;
 
 /// Input, output or state slots of one single component, the widest every port can be.
 pub const max_slots: u32 = max_ports * max_slots_per_port;

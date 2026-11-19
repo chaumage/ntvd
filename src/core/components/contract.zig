@@ -48,7 +48,7 @@ pub const FanIn = enum {
 };
 
 /// How a port is laid out in the flat signal and state arrays.
-pub const Shape = enum { scalar, vec3, quat, wrench };
+pub const Shape = enum { scalar, vec3, quat, wrench, airflow };
 
 /// What a port physically carries. The quantity fixes the dimension of a vector port and
 /// tells the compiler whether two ports may be connected.
@@ -60,6 +60,7 @@ pub const Quantity = enum {
     force, // N
     moment, // N*m
     wrench, // force + moment at one point
+    airflow, // local flow field: velocity, density, sound speed and field rate
     angular_rate, // rad/s
     quaternion, // orientation
 };
@@ -81,6 +82,7 @@ pub const PortType = struct {
             .vec3 => 3,
             .quat => 4,
             .wrench => 6, // force xyz, then moment xyz
+            .airflow => 8, // origin velocity xyz, density, sound speed, rate xyz
         };
     }
 };
@@ -91,10 +93,8 @@ pub const Port = struct {
 };
 
 /// Per-component information supplied by the compiled plan, never stored in the model.
-/// A kind that needs its own placement reads it here; kinds that do not use it ignore it.
-pub const Context = struct {
-    placement: base.Placement = .{},
-};
+/// Kinds work in their own frame; the compiler resolves placements into generated nodes.
+pub const Context = struct {};
 
 /// A scalar port: one slot, no frame.
 pub fn scalar(dim: Dim) PortType {
@@ -114,6 +114,12 @@ pub fn quat(frame: Frame) PortType {
 /// A force-and-moment port in `frame`; the two parts carry their own dimensions.
 pub fn wrench(frame: Frame) PortType {
     return .{ .dim = .{}, .shape = .wrench, .quantity = .wrench, .frame = frame };
+}
+
+/// A local airflow field port. The field itself is frame-bearing; its scalar fields carry
+/// their own dimensions, so `dim` stays empty as it does for a wrench.
+pub fn airflow(frame: Frame) PortType {
+    return .{ .dim = .{}, .shape = .airflow, .quantity = .airflow, .frame = frame };
 }
 
 pub const Signature = struct {
@@ -298,7 +304,8 @@ fn shapeOf(comptime name: []const u8, comptime T: type) Shape {
     if (T == base.Vec3) return .vec3;
     if (T == base.Quat) return .quat;
     if (T == base.Wrench) return .wrench;
-    @compileError("port '" ++ name ++ "' must be f64, Vec3, Quat or Wrench, not " ++
+    if (T == base.Airflow) return .airflow;
+    @compileError("port '" ++ name ++ "' must be f64, Vec3, Quat, Wrench or Airflow, not " ++
         @typeName(T));
 }
 
@@ -307,7 +314,9 @@ fn widthOf(comptime T: type) u8 {
     if (T == base.Vec3) return 3;
     if (T == base.Quat) return 4;
     if (T == base.Wrench) return 6;
-    @compileError("port field must be f64, Vec3, Quat or Wrench, not " ++ @typeName(T));
+    if (T == base.Airflow) return 8;
+    @compileError("port field must be f64, Vec3, Quat, Wrench or Airflow, not " ++
+        @typeName(T));
 }
 
 /// Dimension implied by a physical vector quantity, or null when the quantity is not one.
@@ -319,7 +328,7 @@ fn quantityDim(q: Quantity) ?Dim {
         .force => base.dim.force,
         .moment => base.dim.moment,
         .angular_rate => base.dim.angular_rate,
-        .scalar, .wrench, .quaternion => null,
+        .scalar, .wrench, .airflow, .quaternion => null,
     };
 }
 
@@ -348,6 +357,11 @@ fn checkPortType(comptime name: []const u8, comptime T: type, comptime pt: PortT
                 @compileError(where ++ ": a wrench port must have quantity .wrench");
             }
         },
+        .airflow => {
+            if (pt.quantity != .airflow) {
+                @compileError(where ++ ": an airflow port must have quantity .airflow");
+            }
+        },
         .vec3 => {
             if (pt.quantity == .quaternion or pt.quantity == .wrench) {
                 @compileError(where ++ ": a vec3 port cannot have quantity " ++
@@ -374,6 +388,7 @@ pub fn isValidPortType(pt: PortType) bool {
             (quantityDim(pt.quantity) == null or quantityDim(pt.quantity).?.eql(pt.dim)),
         .quat => pt.frame != .none and pt.quantity == .quaternion,
         .wrench => pt.frame != .none and pt.quantity == .wrench,
+        .airflow => pt.frame != .none and pt.quantity == .airflow,
     };
 }
 
@@ -387,7 +402,16 @@ fn readShape(comptime T: type, values: []const f64) T {
         .force = readShape(base.Vec3, values[0..3]),
         .moment = readShape(base.Vec3, values[3..6]),
     };
-    @compileError("port field must be f64, Vec3, Quat or Wrench, not " ++ @typeName(T));
+    if (T == base.Airflow) return .{
+        .origin = .{
+            .velocity = readShape(base.Vec3, values[0..3]),
+            .density = values[3],
+            .speed_of_sound = values[4],
+        },
+        .rate = readShape(base.Vec3, values[5..8]),
+    };
+    @compileError("port field must be f64, Vec3, Quat, Wrench or Airflow, not " ++
+        @typeName(T));
 }
 
 fn writeShape(comptime T: type, value: T, out: []f64) void {
@@ -413,7 +437,15 @@ fn writeShape(comptime T: type, value: T, out: []f64) void {
         writeShape(base.Vec3, value.moment, out[3..6]);
         return;
     }
-    @compileError("port field must be f64, Vec3, Quat or Wrench, not " ++ @typeName(T));
+    if (T == base.Airflow) {
+        writeShape(base.Vec3, value.origin.velocity, out[0..3]);
+        out[3] = value.origin.density;
+        out[4] = value.origin.speed_of_sound;
+        writeShape(base.Vec3, value.rate, out[5..8]);
+        return;
+    }
+    @compileError("port field must be f64, Vec3, Quat, Wrench or Airflow, not " ++
+        @typeName(T));
 }
 
 pub fn fromSlice(comptime T: type, values: []const f64) T {
@@ -526,8 +558,7 @@ fn sameBits(a: []const f64, b: []const f64) bool {
 ///   * evaluation is deterministic, bit for bit, for the same context;
 ///   * for kinds declared `feedthrough = false`, outputs ignore the inputs entirely
 ///     (verified by replacing the inputs with NaN).
-/// The context is varied between samples so a kind that reads its placement is exercised,
-/// but no equality across contexts is assumed: placement is legitimate per-instance data.
+/// The context carries no placement: the compiler resolves placements into generated nodes.
 pub fn expectKindContract(
     comptime M: type,
     model: *const M,
@@ -543,37 +574,19 @@ pub fn expectKindContract(
     var u: [limits.max_slots]f64 = undefined;
     var y1: [limits.max_slots]f64 = undefined;
     var y2: [limits.max_slots]f64 = undefined;
-    var y3: [limits.max_slots]f64 = undefined;
     var dx1: [limits.max_slots]f64 = undefined;
     var dx2: [limits.max_slots]f64 = undefined;
 
     for (0..samples) |_| {
         randomFill(x[0..ns], rng);
         randomFill(u[0..ni], rng);
-        const ctx: Context = .{ .placement = .{
-            .position = .{
-                .x = rng.range(-5.0, 5.0),
-                .y = rng.range(-5.0, 5.0),
-                .z = rng.range(-5.0, 5.0),
-            },
-            .orientation = base.Quat.fromEuler(
-                rng.range(-1.0, 1.0),
-                rng.range(-1.0, 1.0),
-                rng.range(-3.0, 3.0),
-            ),
-        } };
+        const ctx: Context = .{};
 
         const v1 = outputsFlat(M, model, x[0..ns], u[0..ni], y1[0..no], ctx);
         const v2 = outputsFlat(M, model, x[0..ns], u[0..ni], y2[0..no], ctx);
         for (y1[0..no]) |value| try std.testing.expect(std.math.isFinite(value));
         try std.testing.expectEqual(v1, v2);
         try std.testing.expect(sameBits(y1[0..no], y2[0..no]));
-
-        // A different placement must still produce a finite, deterministic result.
-        const ctx2: Context = .{ .placement = .{} };
-        const v3 = outputsFlat(M, model, x[0..ns], u[0..ni], y3[0..no], ctx2);
-        _ = v3;
-        for (y3[0..no]) |value| try std.testing.expect(std.math.isFinite(value));
 
         if (!sig.feedthrough) {
             @memset(u[0..ni], std.math.nan(f64));
