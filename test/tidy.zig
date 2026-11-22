@@ -33,9 +33,10 @@ const prefix_owners = [_][]const u8{
 /// apply as soon as they contain Zig code.
 const layers = [_]struct { dir: []const u8, may_import: []const []const u8 }{
     .{ .dir = "src/core/base/", .may_import = &.{} },
-    .{ .dir = "src/core/components/", .may_import = &.{"base"} },
-    .{ .dir = "src/core/model/", .may_import = &.{ "base", "components" } },
-    .{ .dir = "src/core/solve/", .may_import = &.{ "base", "model" } },
+    .{ .dir = "src/core/multibody/", .may_import = &.{"base"} },
+    .{ .dir = "src/core/components/", .may_import = &.{ "base", "multibody" } },
+    .{ .dir = "src/core/model/", .may_import = &.{ "base", "multibody", "components" } },
+    .{ .dir = "src/core/solve/", .may_import = &.{ "base", "multibody", "model" } },
     .{ .dir = "src/analysis/", .may_import = &.{ "base", "model", "solve" } },
     .{ .dir = "src/optimize/", .may_import = &.{ "base", "model", "solve", "analysis" } },
     .{ .dir = "src/io/", .may_import = &.{ "base", "model" } },

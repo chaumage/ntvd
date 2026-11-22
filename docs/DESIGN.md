@@ -22,11 +22,12 @@ Out of scope for the core: user interface, file formats, plotting. They are shel
 
 ```
 src/analysis/           steady analyses (built today)
-  L4  analysis      trim, directional envelope; (planned) mission segments
+  L5  analysis      trim, directional envelope; (planned) mission segments
 src/core/               the solver (built today)
-  L3  solve        time integration, damped Newton; (planned) algebraic loops
-  L2  model        Spec -> compile -> Plan (+ Workspace)
-  L1  components   contract + kinds (air, airflow, body, gain, wing, ...)
+  L4  solve        time integration, damped Newton; (planned) algebraic loops
+  L3  model        Spec -> compile -> Plan (+ Workspace)
+  L2  components   contract + kinds (air, airflow, body, gain, wing, ...)
+  L1  multibody    spatial algebra, spatial inertia, joints, rigid-body dynamics
   L0  base         dim, units, geometry, validity, tables, linalg, rng, atmosphere, limits
 ```
 

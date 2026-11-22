@@ -85,10 +85,11 @@ top-level directory, so adding a GUI or a CLI never disturbs the solver.
 | Directory | Layer | Role |
 |---|---|---|
 | `src/core/base` | L0 | dimensions, units, geometry, lookup tables, linear algebra, rng, atmosphere |
-| `src/core/components` | L1 | the component contract and the physical models |
-| `src/core/model` | L2 | architecture spec, compiler, immutable evaluation plan |
-| `src/core/solve` | L3 | numerical methods acting on a plan (time integration, damped Newton) |
-| `src/analysis/` | L4 | trim points, directional envelope, mission segments |
+| `src/core/multibody` | L1 | spatial algebra, spatial inertia, joints, rigid-body dynamics |
+| `src/core/components` | L2 | the component contract and the physical models |
+| `src/core/model` | L3 | architecture spec, compiler, immutable evaluation plan |
+| `src/core/solve` | L4 | numerical methods acting on a plan (time integration, damped Newton) |
+| `src/analysis/` | L5 | trim points, directional envelope, mission segments |
 | `src/optimize/` | planned | design-variable optimization over analyses |
 | `src/io/` | planned | spec and result file formats |
 | `src/cli/` | planned | command-line front end |

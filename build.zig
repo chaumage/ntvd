@@ -7,10 +7,12 @@
 //! compile.
 //!
 //!   base        L0   dimensions, tables, linear algebra, rng           (std only)
-//!   components  L1   component contract and physical models            (base)
-//!   model       L2   architecture spec -> validated, compiled plan     (base, components)
-//!   solve       L3   time integration, damped Newton                   (base, model)
-//!   analysis    L4   steady-flight trim                                (base, model, solve)
+//!   multibody   L1   spatial algebra, joints and rigid-body dynamics   (base)
+//!   components  L2   component contract and physical models            (base, multibody)
+//!   model       L3   architecture spec -> validated, compiled plan     (base, multibody,
+//!                    components)
+//!   solve       L4   time integration, damped Newton                   (base, multibody, model)
+//!   analysis    L5   steady-flight trim                                (base, model, solve)
 //!
 //! The directories `src/{optimize,io,cli,gui}/` are reserved for layers that will sit above
 //! the core solver. They are not built yet; see their READMEs for the plan.
@@ -42,15 +44,21 @@ pub fn build(b: *std.Build) void {
     const fuzz_verbose = b.option(bool, "fuzz-verbose", "Print the fuzz summary") orelse false;
 
     const base = addLayer(b, "base", "src/core/base/root.zig", target, optimize, &.{});
+    const multibody = addLayer(b, "multibody", "src/core/multibody/root.zig", target, optimize, &.{
+        .{ .name = "base", .module = base },
+    });
     const components = addLayer(b, "components", "src/core/components/root.zig", target, optimize, &.{
         .{ .name = "base", .module = base },
+        .{ .name = "multibody", .module = multibody },
     });
     const model = addLayer(b, "model", "src/core/model/root.zig", target, optimize, &.{
         .{ .name = "base", .module = base },
+        .{ .name = "multibody", .module = multibody },
         .{ .name = "components", .module = components },
     });
     const solve = addLayer(b, "solve", "src/core/solve/root.zig", target, optimize, &.{
         .{ .name = "base", .module = base },
+        .{ .name = "multibody", .module = multibody },
         .{ .name = "model", .module = model },
     });
     const analysis = addLayer(b, "analysis", "src/analysis/root.zig", target, optimize, &.{
@@ -65,7 +73,14 @@ pub fn build(b: *std.Build) void {
     const fuzz_step = b.step("fuzz", "Run the architecture fuzzer");
 
     // Per-layer unit tests.
-    const layers = [_]*std.Build.Module{ base, components, model, solve, analysis };
+    const layers = [_]*std.Build.Module{
+        base,
+        multibody,
+        components,
+        model,
+        solve,
+        analysis,
+    };
     for (layers) |layer| {
         const unit = b.addTest(.{ .root_module = layer, .filters = filters });
         check_step.dependOn(&unit.step);

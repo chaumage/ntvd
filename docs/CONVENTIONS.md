@@ -168,7 +168,50 @@ attitude_dot = ½ attitude · (0, ω)
   generated supply node applies the rate shift `omega x r`. Pure rotations between world and
   body and the static placement transform of §2 are all the graph applies.
 
-## 8. Reserved identifiers
+## 8. Spatial vectors
+
+The multibody layer uses **linear-first** 6D vectors. Block indices 0..2 are linear/force, and
+3..5 are angular/moment:
+
+```
+Motion6  = [ linear velocity or spatial linear, angular velocity or angular acceleration ]
+Wrench6  = [ force, moment ]
+```
+
+This matches the flat order of `base.Wrench`. Power is `force . linear + moment . angular`.
+Featherstone's texts often use angular-first order; convert block order once at the boundary and
+never mix the two conventions in one expression.
+
+A `Transform` maps **child coordinates to parent coordinates**. Its rotation `R` maps child axes
+to parent axes, and its translation `p` is the child origin expressed in parent coordinates:
+
+```
+point_parent = R * point_child + p
+
+motion.linear_parent  = R * motion.linear + p x (R * motion.angular)
+motion.angular_parent = R * motion.angular
+
+wrench.force_parent  = R * wrench.force
+wrench.moment_parent = R * wrench.moment + p x (R * wrench.force)
+```
+
+These transforms preserve power. Spatial acceleration is not the classical acceleration of the
+frame origin; the helper is:
+
+```
+classic.linear = spatial.linear + omega x linear_velocity
+```
+
+For a point at offset `r` in the frame:
+
+```
+a_point = classic.linear + alpha x r + omega x (omega x r)
+```
+
+The dual cross products used by recursive dynamics are defined so that
+`power(crossMotion(v, m), w) = -power(m, crossWrench(v, w))`.
+
+## 9. Reserved identifiers
 
 - Generated nodes are named `__x_<n>`. User components and externals may not use the `__x_`
   prefix.

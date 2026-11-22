@@ -1,0 +1,10 @@
+//! Layer 1: multibody foundations. Depends only on `base`.
+//!
+//! Spatial algebra, spatial inertia, joints and recursive dynamics live here. Force elements
+//! remain in `components`; the multibody core owns no aerodynamics or control policy.
+
+pub const spatial = @import("spatial.zig");
+
+test {
+    _ = @import("spatial.zig");
+}
