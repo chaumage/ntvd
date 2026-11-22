@@ -103,6 +103,8 @@ modules it is given in `build.zig`. The same rule is reserved for the planned la
 ## Documents
 
 - [`docs/DESIGN.md`](docs/DESIGN.md): architecture, decisions and their rationale, roadmap
+- [`docs/MULTIBODY_ARCHITECTURE.md`](docs/MULTIBODY_ARCHITECTURE.md): selected direction for
+  multibody inertia, joints and articulated dynamics
 - [`docs/CONVENTIONS.md`](docs/CONVENTIONS.md): frames, signs, orientation and placement rules
 - [`docs/TIGER_STYLE.md`](docs/TIGER_STYLE.md): the coding rules and which ones a machine checks
 - [`docs/ADDING_A_COMPONENT.md`](docs/ADDING_A_COMPONENT.md): add a kind or a new model

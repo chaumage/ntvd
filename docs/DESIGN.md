@@ -59,6 +59,10 @@ placement, transforms as ordinary graph nodes, and caller-provided exact storage
 reordering nodes into execution order, fusing outputs with derivatives, and a lean `release`
 evaluation path remain deferred until a 3D profile justifies them.
 
+The selected direction for articulated dynamics is recorded in
+[`MULTIBODY_ARCHITECTURE.md`](MULTIBODY_ARCHITECTURE.md). It keeps the compiled dataflow front
+end, but makes inertia, joints and the multibody solver first-class.
+
 ## 3. Decisions
 
 ### D1. Components are plain `f64` functions; no generic scalar, no automatic differentiation
