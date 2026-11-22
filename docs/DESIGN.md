@@ -26,7 +26,7 @@ src/analysis/           steady analyses (built today)
 src/core/               the solver (built today)
   L3  solve        time integration, damped Newton; (planned) algebraic loops
   L2  model        Spec -> compile -> Plan (+ Workspace)
-  L1  components   contract + kinds (air, airflow, body, gain, lift_surface, wing, ...)
+  L1  components   contract + kinds (air, airflow, body, gain, wing, ...)
   L0  base         dim, units, geometry, validity, tables, linalg, rng, atmosphere, limits
 ```
 
@@ -74,13 +74,13 @@ changing existing ones. Decide when a real need appears, with measurements of th
 
 ### D2. Kinds and models: the fidelity ladder
 
-A **kind** is a physical role with a fixed signature (a lift surface takes airspeed, angle of
-attack and density, and returns lift and drag). A **model** is one implementation of a kind.
-In code a kind is a `union(enum)` whose variants are its models:
+A **kind** is a physical role with a fixed signature (a wing takes a local airflow field and
+returns a local wrench). A **model** is one implementation of a kind. In code a kind is a
+`union(enum)` whose variants are its models:
 
 ```zig
-.lift_surface = .{ .linear = .{ ... } }        // first estimate
-.lift_surface = .{ .polar_table = .{ ... } }   // measured or simulated polars
+.wing = .{ .linear = .{ ... } }        // first estimate
+.wing = .{ .polar_table = .{ ... } }   // measured or simulated polars
 ```
 
 All models of a kind share its signature, so changing the model never changes the wiring.
@@ -119,10 +119,10 @@ Wide ports occupy consecutive slots in the flat signal and state arrays. One por
 wiring entry, carrying `width` slots; a summing input adds every source slot by slot. The
 plan stores slot offsets and widths, so evaluation stays a flat loop.
 
-Every component function also receives a `contract.Context`, which carries the component's
-resolved `Placement`: where its local frame sits in the body frame and how it is turned. The
-plan fills it in from the spec, so a kind never parses Euler angles or keeps its own copy. A
-kind that only works in its own local frame ignores it.
+Every component function also receives a `contract.Context`, which is empty: placement and frame
+resolution belong to generated nodes, not to the kind. The compiler turns a spec placement into
+`frame_transform`, `flow_supply` and rigid mount nodes, so a kind works only in its own local
+frame and never parses Euler angles or keeps its own copy.
 
 - A **static** kind has no states; its outputs depend on its inputs (`feedthrough = true`).
 - A **dynamic** kind has states with `dx/dt = f(x, u)`. If its outputs depend on the states
@@ -271,9 +271,9 @@ as defensive checks in `compile.zig`.
 
 ## 6. Status and roadmap
 
-Done: base layer; component contract with dynamics and fidelity variants; eleven kinds
-(`air`, `airflow`, `body`, `flow_supply`, `frame_transform`, `gain`, `lift_surface`, `load`,
-`point_mass`, `thruster`, `wing`); spec/compile/plan; RK4 integration; fuzzer; style checker;
+Done: base layer; component contract with dynamics and fidelity variants; ten kinds
+(`air`, `airflow`, `body`, `flow_supply`, `frame_transform`, `gain`, `load`, `point_mass`,
+`thruster`, `wing`); spec/compile/plan; RK4 integration; fuzzer; style checker;
 frame/placement conventions and geometry primitives (`Vec3`, `Quat`, `Rotation`); placements in
 the spec, generated cross-frame vector and airflow supply transforms, and single-wire rigid
 attachment (Phase 3); the 6-DOF body with Newton-Euler dynamics, gravity, quaternion kinematics
@@ -282,7 +282,7 @@ polar-table models that sample it, and a 3D thruster with a uniform local-airflo
 interface (Phase 5);
 a damped Newton solver and reduced level-flight trim (Phase 6); directional envelope with a glider terminal-velocity
 case, thrust/lift limits and a deterministic sweep driver (Phase 7); a fuzzer that generates
-placements, frames and rigid attachments and asserts error-class coverage, plus a style rule that
+placements, frames, airflow attachments and rigid wires and asserts error-class coverage, plus a style rule that
 protects the generated-node name prefix and the recorded architecture verdict (Phase 8).
 
 Next, roughly in order:
@@ -307,8 +307,8 @@ Next, roughly in order:
 - The 6-DOF body models principal inertia only (no products of inertia). The generic
   cross-frame velocity transform still refuses a local destination; local flow comes from a
   generated `flow_supply` node, which applies the rate shift `ω × r` at the consumer's
-  placement. `lift_surface` remains the one-dimensional sizing kind. `wing` and `thruster` are
-  wrench-only; new airflow kinds should follow the same interface.
+  placement. `wing` and `thruster` are wrench-only; new airflow kinds should follow the same
+  interface.
 - A `wing` has no intrinsic pitching moment: `wrench.moment` is zero. A measured moment model
   is a future extension. Flow sampling is currently uniform at the field rate; non-uniform
   atmospheric fields are not modelled.

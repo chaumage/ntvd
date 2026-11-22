@@ -5,10 +5,10 @@ Two operations: add a **model** to an existing kind (a new fidelity level), or a
 
 ## A. Add a model to an existing kind
 
-Example: a lift surface whose polars come from a lifting-line solver, as a closed form with
-different parameters. Say it is called `swept_linear`.
+Example: a wing whose polars come from a lifting-line solver, as a closed form with different
+parameters. Say it is called `swept_linear`.
 
-1. In the kind's file (`src/core/components/lift_surface.zig`), define the model struct with its
+1. In the kind's file (`src/core/components/wing.zig`), define the model struct with its
    parameters and three functions:
    ```zig
    pub const SweptLinear = struct {

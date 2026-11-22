@@ -1,7 +1,7 @@
 //! The component contract: what every physical building block must look like.
 //!
 //! Vocabulary
-//!   kind       A physical role with a fixed signature (a lift surface, a thruster, ...).
+//!   kind       A physical role with a fixed signature (a wing, a thruster, ...).
 //!              Implemented as a tagged union called `Model`.
 //!   model      One interchangeable implementation of a kind at some fidelity (an analytic
 //!              lifting-line wing, a table of measured polars, ...). All models of a kind

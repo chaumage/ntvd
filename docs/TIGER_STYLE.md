@@ -76,5 +76,5 @@ loops to single examples. A bug becomes a test before it becomes a fix.
   before committing.
 - A struct holding slices only *borrows* them. Returning a `Spec` built from `&.{ ... }`
   containing runtime values dangles: return the backing array by value and borrow it in the
-  caller (see `falling_body.components` in `src/core/model/scenarios.zig`).
+  caller (see `aircraft.components` in `src/core/model/scenarios.zig`).
 - `std.testing.io` provides an `Io` for tests that touch the filesystem.

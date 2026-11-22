@@ -29,30 +29,32 @@ part of this project's safety model. `ReleaseFast` removes them, for benchmarkin
 
 ## What it looks like
 
-A body falling through air, slowed by drag. The loop `velocity -> drag -> force ->
-acceleration -> velocity` closes through the mass's state, so no algebraic solver is needed.
-(Full version in `src/core/model/scenarios.zig`, integrated and checked against the analytic
-terminal velocity in `src/core/solve/integrate.zig`.)
+A wing in a shared airflow field, attached to a 6-DOF body. The compiler supplies local airflow
+at the wing's placement and turns its local wrench into a body wrench; the feedback loop through
+the body's state needs no algebraic solver. (Full version in `src/core/model/scenarios.zig`.)
 
 ```zig
 const spec: model.Spec = .{
     .components = &.{
-        .{ .name = "body",    .component = .{ .point_mass = .{ .rigid = .{ .mass_kg = 2.0 } } } },
-        .{ .name = "surface", .component = .{ .lift_surface = .{ .linear = .{ ... } } } },
-        .{ .name = "air",     .component = .{ .air = .{ .isa = .{} } } },
+        .{ .name = "body", .component = .{ .body = .{ .six_dof = .{
+            .mass_kg = 2.0,
+            .inertia_kg_m2 = .{ .x = 0.5, .y = 1.0, .z = 1.5 },
+        } } } },
+        .{ .name = "air",  .component = .{ .air = .{ .isa = .{} } } },
+        .{ .name = "flow", .component = .{ .airflow = .{ .freestream = .{} } } },
+        .{ .name = "wing", .component = .{ .wing = .{ .linear = .{ ... } } } },
     },
     .externals = &.{
         .{ .name = "altitude", .dim = base.dim.length },
-        .{ .name = "alpha",    .dim = base.dim.angle },
-        .{ .name = "weight",   .dim = base.dim.force },
     },
     .connections = &.{
-        .{ .from = "altitude",      .to = "air.altitude" },
-        .{ .from = "air.density",   .to = "surface.density" },
-        .{ .from = "body.velocity", .to = "surface.airspeed" },
-        .{ .from = "alpha",         .to = "surface.alpha" },
-        .{ .from = "weight",        .to = "body.force" },
-        .{ .from = "surface.drag",  .to = "body.force", .gain = -1.0 },
+        .{ .from = "altitude", .to = "air.altitude" },
+        .{ .from = "body.velocity_body", .to = "flow.velocity_body" },
+        .{ .from = "body.rate_body",     .to = "flow.rate_body" },
+        .{ .from = "air.density",        .to = "flow.density" },
+        .{ .from = "air.speed_of_sound", .to = "flow.speed_of_sound" },
+        .{ .from = "flow.airflow", .to = "wing.airflow", .attachment = .airflow },
+        .{ .from = "wing.wrench",  .to = "body.mount",   .attachment = .rigid },
     },
 };
 
@@ -72,8 +74,8 @@ const ws = model.Workspace.into(plan, &ws_storage);
 ```
 
 To replace the analytic wing by measured wind-tunnel data, change **one value**, from
-`.lift_surface = .{ .linear = ... }` to `.lift_surface = .{ .polar_table = ... }`. The
-connections do not change. That is the whole mechanism for gaining fidelity over a project.
+`.wing = .{ .linear = ... }` to `.wing = .{ .polar_table = ... }`. The connections do not change.
+That is the whole mechanism for gaining fidelity over a project.
 
 ## Layout
 

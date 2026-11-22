@@ -120,14 +120,7 @@ fn randomComponent(rng: *Rng) model.Component {
     return switch (rng.below(100)) {
         0...14 => .{ .air = .{ .isa = .{ .delta_t_k = rng.range(-20.0, 20.0) } } },
         15...29 => .{ .gain = .{ .linear = .{ .k = rng.range(-3.0, 3.0) } } },
-        30...49 => .{ .lift_surface = .{ .linear = .{
-            .area_m2 = positive,
-            .aspect_ratio = rng.range(1.0, 12.0),
-            .cl_alpha_per_rad = rng.range(3.0, 6.0),
-            .cd0 = rng.range(0.0, 0.1),
-            .oswald = rng.range(0.5, 1.0),
-            .alpha_stall_rad = rng.range(0.1, 0.4),
-        } } },
+        30...49 => wingModel(rng),
         50...64 => .{ .thruster = .{ .linear_decay = .{
             .static_thrust_n = positive,
             .max_speed_ms = rng.range(10.0, 80.0),

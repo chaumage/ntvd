@@ -6,8 +6,8 @@
 //! contract at compile time, so a malformed kind cannot even be built.
 //!
 //! Selecting a model is selecting a variant of the kind's own union:
-//!   `.{ .lift_surface = .{ .linear = .{ ... } } }`
-//!   `.{ .lift_surface = .{ .polar_table = .{ ... } } }`
+//!   `.{ .wing = .{ .linear = .{ ... } } }`
+//!   `.{ .wing = .{ .polar_table = .{ ... } } }`
 //! Both have the same signature, so one can replace the other in an existing architecture.
 
 const std = @import("std");
@@ -20,7 +20,6 @@ pub const body = @import("body.zig");
 pub const flow_supply = @import("flow_supply.zig");
 pub const frame_transform = @import("frame_transform.zig");
 pub const gain = @import("gain.zig");
-pub const lift_surface = @import("lift_surface.zig");
 pub const load = @import("load.zig");
 pub const point_mass = @import("point_mass.zig");
 pub const thruster = @import("thruster.zig");
@@ -33,7 +32,6 @@ pub const Component = union(enum) {
     flow_supply: flow_supply.Model,
     frame_transform: frame_transform.Model,
     gain: gain.Model,
-    lift_surface: lift_surface.Model,
     load: load.Model,
     point_mass: point_mass.Model,
     thruster: thruster.Model,
@@ -101,7 +99,7 @@ test "every kind is registered with a distinct name" {
 }
 
 test "signature and names are reachable through the union" {
-    const c: Component = .{ .lift_surface = .{ .linear = .{
+    const c: Component = .{ .wing = .{ .linear = .{
         .area_m2 = 1.0,
         .aspect_ratio = 6.0,
         .cl_alpha_per_rad = 5.0,
@@ -110,9 +108,9 @@ test "signature and names are reachable through the union" {
         .alpha_stall_rad = 0.3,
     } } };
     const sig = c.signature();
-    try std.testing.expectEqual(@as(?u32, 1), sig.inputIndex("alpha"));
-    try std.testing.expectEqual(@as(?u32, 1), sig.outputIndex("drag"));
-    try std.testing.expectEqualStrings("lift_surface", c.kindName());
+    try std.testing.expectEqual(@as(?u32, 0), sig.inputIndex("airflow"));
+    try std.testing.expectEqual(@as(?u32, 0), sig.outputIndex("wrench"));
+    try std.testing.expectEqualStrings("wing", c.kindName());
     try std.testing.expectEqualStrings("linear", c.modelName());
     try std.testing.expect(c.validate() == null);
 }

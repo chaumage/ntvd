@@ -127,86 +127,34 @@ fn normalizeAttitudes(plan: *const Plan, state: []f64) StepError!void {
 // Tests
 // ---------------------------------------------------------------------------------------
 
-const scenarios = model.scenarios;
-
-/// Comfortably larger than the falling-body plan; the exact size is `bytesNeeded(spec)`.
+/// Comfortably larger than any integration fixture; the exact size is `bytesNeeded(spec)`.
 const test_plan_bytes = 256 * 1024;
 const test_ws_bytes = 8 * 1024;
-
-const falling = struct {
-    const comps = scenarios.falling_body.components(scenarios.falling_body.drag_surface());
-    const spec = scenarios.falling_body.spec(&comps);
-    const n_states = 2;
-
-    const Built = struct { plan: *const Plan, ws: *Workspace };
-
-    /// The storage must outlive the returned pointers.
-    fn build(
-        plan_storage: storage.Buffer,
-        ws_storage: storage.Buffer,
-        diag: *model.Diagnostic,
-    ) !Built {
-        const plan = try model.compileInto(plan_storage, &spec, diag);
-        return .{ .plan = plan, .ws = Workspace.into(plan, ws_storage) };
-    }
-};
-
-test "falling body converges to its analytic terminal velocity" {
-    var plan_storage: [test_plan_bytes]u8 align(storage.alignment) = undefined;
-    var ws_storage: [test_ws_bytes]u8 align(storage.alignment) = undefined;
-    var diag: model.Diagnostic = .{};
-    const built = try falling.build(&plan_storage, &ws_storage, &diag);
-    const plan = built.plan;
-
-    const m = scenarios.falling_body.mass_kg;
-    const g = base.units.g0;
-    const vt = scenarios.falling_body.terminalVelocity();
-    const ext = [_]f64{ 0.0, 0.0, m * g };
-
-    var x: [falling.n_states]f64 = undefined;
-    @memcpy(&x, plan.initial_state);
-    const dt = 0.01;
-    const v_idx = plan.stateIndex("body.velocity").?;
-    const p_idx = plan.stateIndex("body.position").?;
-
-    // Exact solution of m dv/dt = m g - k v^2:  v = vt tanh(g t / vt),
-    // position = vt^2 / g * ln cosh(g t / vt).
-    var t: f64 = 0.0;
-    for (0..1000) |step| {
-        const validity = try rk4Step(plan, &x, &ext, dt, built.ws);
-        try std.testing.expectEqual(Validity.valid, validity);
-        t += dt;
-        if (step % 100 == 99) {
-            const v_exact = vt * std.math.tanh(g * t / vt);
-            const p_exact = vt * vt / g * @log(std.math.cosh(g * t / vt));
-            try std.testing.expectApproxEqAbs(v_exact, x[v_idx], 1e-8);
-            try std.testing.expectApproxEqAbs(p_exact, x[p_idx], 1e-7);
-        }
-    }
-    try std.testing.expectApproxEqRel(vt, x[v_idx], 1e-9);
-}
 
 test "rk4 is fourth-order accurate" {
     var plan_storage: [test_plan_bytes]u8 align(storage.alignment) = undefined;
     var ws_storage: [test_ws_bytes]u8 align(storage.alignment) = undefined;
     var diag: model.Diagnostic = .{};
-    const built = try falling.build(&plan_storage, &ws_storage, &diag);
+    const built = try six_dof.build(&plan_storage, &ws_storage, &diag, 0.0);
     const plan = built.plan;
 
-    const g = base.units.g0;
-    const vt = scenarios.falling_body.terminalVelocity();
-    const ext = [_]f64{ 0.0, 0.0, scenarios.falling_body.mass_kg * g };
-    const v_idx = plan.stateIndex("body.velocity").?;
+    // A constant torque about body x gives omega = a*t and roll angle = a*t^2/2. The
+    // quaternion is a nonlinear function of time, so this exercises more than a linear ramp.
+    const moment = 1.0;
+    const ext = [_]f64{ 0.0, 0.0, 0.0, moment, 0.0, 0.0 };
     const t_end = 1.0;
-    const v_exact = vt * std.math.tanh(g * t_end / vt);
+    const angular_accel = moment / six_dof.inertia.x;
+    const angle = 0.5 * angular_accel * t_end * t_end;
+    const expected = base.Quat.fromEuler(angle, 0.0, 0.0);
 
     var errors: [2]f64 = undefined;
     for ([_]u32{ 10, 20 }, 0..) |steps, i| {
-        var x: [falling.n_states]f64 = undefined;
-        @memcpy(&x, plan.initial_state);
+        var x: [six_dof.n_states]f64 = undefined;
+        plan.copyInitialState(&x);
         const dt = t_end / @as(f64, @floatFromInt(steps));
         for (0..steps) |_| _ = try rk4Step(plan, &x, &ext, dt, built.ws);
-        errors[i] = @abs(x[v_idx] - v_exact);
+        const actual = stateQuat(plan, &x, "body.attitude");
+        errors[i] = @abs(actual.x - expected.x);
     }
     // Halving the step divides the error by 2^4 = 16 (observed order between 3.5 and 4.5).
     const order = std.math.log2(errors[0] / errors[1]);
@@ -217,13 +165,13 @@ test "a diverging simulation is reported and the last good state is kept" {
     var plan_storage: [test_plan_bytes]u8 align(storage.alignment) = undefined;
     var ws_storage: [test_ws_bytes]u8 align(storage.alignment) = undefined;
     var diag: model.Diagnostic = .{};
-    const built = try falling.build(&plan_storage, &ws_storage, &diag);
+    const built = try six_dof.build(&plan_storage, &ws_storage, &diag, 0.0);
     const plan = built.plan;
 
-    // A force of 1e307 N on 2 kg overflows the velocity within two steps.
-    const ext = [_]f64{ 0.0, 0.0, 1.0e307 };
-    var x: [falling.n_states]f64 = undefined;
-    @memcpy(&x, plan.initial_state);
+    // A force of 1e307 N on the 2 kg body overflows within one large step.
+    const ext = [_]f64{ 1.0e307, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    var x: [six_dof.n_states]f64 = undefined;
+    plan.copyInitialState(&x);
     var last_good = x;
     var diverged = false;
     for (0..10) |_| {
@@ -243,11 +191,11 @@ test "nonsense time steps are refused" {
     var plan_storage: [test_plan_bytes]u8 align(storage.alignment) = undefined;
     var ws_storage: [test_ws_bytes]u8 align(storage.alignment) = undefined;
     var diag: model.Diagnostic = .{};
-    const built = try falling.build(&plan_storage, &ws_storage, &diag);
+    const built = try six_dof.build(&plan_storage, &ws_storage, &diag, 0.0);
     const plan = built.plan;
-    var x: [falling.n_states]f64 = undefined;
-    @memcpy(&x, plan.initial_state);
-    const ext = [_]f64{ 0.0, 0.0, 1.0 };
+    var x: [six_dof.n_states]f64 = undefined;
+    plan.copyInitialState(&x);
+    const ext = [_]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
     for ([_]f64{ 0.0, -1.0, std.math.nan(f64), std.math.inf(f64) }) |dt| {
         const result = rk4Step(plan, &x, &ext, dt, built.ws);
         try std.testing.expectError(error.Diverged, result);

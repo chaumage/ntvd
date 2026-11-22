@@ -29,9 +29,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const base = @import("base");
 const contract = @import("contract.zig");
-const surface = @import("lift_surface.zig");
 
-pub const Table = surface.Table;
+pub const Table = base.interp.Table1D(base.limits.max_table_points);
 
 pub const Model = union(enum) {
     linear: Linear,
@@ -69,37 +68,64 @@ pub const Model = union(enum) {
 /// fixed array of spanwise points; the supplied field supports it without a signature change.
 const reference_point = base.Vec3.zero;
 
+const Coefficients = struct {
+    lift: f64 = 0.0,
+    drag: f64 = 0.0,
+    validity: base.Validity = .invalid,
+};
+
 const impossible: contract.Evaluated(Model.Out) = .{
     .value = .{ .wrench = .{} },
     .validity = .invalid,
 };
 
-/// Converts a sampled flow into the scalar inputs the shared lifting-surface models consume.
-fn surfaceInput(flow: base.Flow) surface.Model.In {
-    return .{
-        .airspeed = flow.airspeed(),
-        .alpha = flow.alpha(),
-        .density = flow.density,
-    };
-}
-
 /// Dynamic pressure times reference area, q * S.
 fn dynamicForce(area: f64, flow: base.Flow) f64 {
-    return 0.5 * flow.density * flow.airspeed() * flow.airspeed() * area;
+    const speed = flow.airspeed();
+    return 0.5 * flow.density * speed * speed * area;
 }
 
 /// Groups the coefficients of the lifting part into the local wrench.
-fn evaluated(
-    force: surface.Model.Out,
-    side_force: f64,
-    validity: base.Validity,
-) contract.Evaluated(Model.Out) {
-    if (validity == .invalid) return impossible;
+fn evaluated(coefficients: Coefficients, side_force: f64) contract.Evaluated(Model.Out) {
+    if (coefficients.validity == .invalid) return impossible;
     return .{ .value = .{ .wrench = .{ .force = .{
-        .x = -force.drag,
+        .x = -coefficients.drag,
         .y = side_force,
-        .z = -force.lift,
-    } } }, .validity = validity };
+        .z = -coefficients.lift,
+    } } }, .validity = coefficients.validity };
+}
+
+fn validateLinear(
+    area_m2: f64,
+    aspect_ratio: f64,
+    cl_alpha_per_rad: f64,
+    cd0: f64,
+    oswald: f64,
+    alpha_stall_rad: f64,
+    cl0: f64,
+) contract.ParamCheck {
+    if (!contract.isPositive(area_m2)) return "area_m2 must be positive";
+    if (!contract.isPositive(aspect_ratio)) return "aspect_ratio must be positive";
+    if (!contract.isPositive(cl_alpha_per_rad)) return "cl_alpha_per_rad must be positive";
+    if (!contract.isNonNegative(cd0)) return "cd0 must be non-negative";
+    if (!contract.isPositive(oswald)) return "oswald must be positive";
+    if (oswald > 1.2) return "oswald above 1.2 is not physical for a single surface";
+    if (!contract.isPositive(alpha_stall_rad)) return "alpha_stall_rad must be positive";
+    if (!contract.isFinite(cl0)) return "cl0 must be finite";
+    return null;
+}
+
+fn validatePolar(area_m2: f64, cd: Table) contract.ParamCheck {
+    if (!contract.isPositive(area_m2)) return "area_m2 must be positive";
+    for (cd.ys[0..cd.len]) |c| {
+        if (c < 0.0) return "cd table contains a negative drag coefficient";
+    }
+    return null;
+}
+
+fn validateSideForce(cy_beta_per_rad: f64) contract.ParamCheck {
+    if (!contract.isFinite(cy_beta_per_rad)) return "cy_beta_per_rad must be finite";
+    return null;
 }
 
 pub const Linear = struct {
@@ -114,24 +140,35 @@ pub const Linear = struct {
     /// Side-force coefficient slope, positive for a force along local `+y` with positive beta.
     cy_beta_per_rad: f64 = 0.0,
 
-    fn lifting(self: *const Linear) surface.Linear {
-        return .{
-            .area_m2 = self.area_m2,
-            .aspect_ratio = self.aspect_ratio,
-            .cl_alpha_per_rad = self.cl_alpha_per_rad,
-            .cd0 = self.cd0,
-            .oswald = self.oswald,
-            .alpha_stall_rad = self.alpha_stall_rad,
-            .cl0 = self.cl0,
-        };
+    pub fn validate(self: *const Linear) contract.ParamCheck {
+        if (validateLinear(
+            self.area_m2,
+            self.aspect_ratio,
+            self.cl_alpha_per_rad,
+            self.cd0,
+            self.oswald,
+            self.alpha_stall_rad,
+            self.cl0,
+        )) |message| return message;
+        return validateSideForce(self.cy_beta_per_rad);
     }
 
-    pub fn validate(self: *const Linear) contract.ParamCheck {
-        if (self.lifting().validate()) |message| return message;
-        if (!contract.isFinite(self.cy_beta_per_rad)) {
-            return "cy_beta_per_rad must be finite";
-        }
-        return null;
+    fn coefficients(self: *const Linear, flow: base.Flow) Coefficients {
+        assert(self.area_m2 > 0.0 and self.aspect_ratio > 0.0 and self.oswald > 0.0);
+        assert(contract.isFinite(self.cl0));
+        if (flow.density < 0.0) return .{};
+
+        const alpha = flow.alpha();
+        const limited = std.math.clamp(alpha, -self.alpha_stall_rad, self.alpha_stall_rad);
+        const speed = flow.airspeed();
+        const q_s = 0.5 * flow.density * speed * speed * self.area_m2;
+        const cl = self.cl0 + self.cl_alpha_per_rad * limited;
+        const cd = self.cd0 + cl * cl / (std.math.pi * self.oswald * self.aspect_ratio);
+        return .{
+            .lift = q_s * cl,
+            .drag = q_s * cd,
+            .validity = if (@abs(alpha) > self.alpha_stall_rad) .beyond_envelope else .valid,
+        };
     }
 
     pub fn outputs(
@@ -145,10 +182,10 @@ pub const Linear = struct {
         contract.assertFiniteFields(u);
         assert(contract.isFinite(self.cy_beta_per_rad));
         const flow = u.airflow.sample(reference_point);
-        const r = self.lifting().outputs(.{}, surfaceInput(flow), .{});
+        const c = self.coefficients(flow);
         const side_force = dynamicForce(self.area_m2, flow) * self.cy_beta_per_rad *
             flow.beta();
-        return evaluated(r.value, side_force, r.validity);
+        return evaluated(c, side_force);
     }
 };
 
@@ -161,20 +198,24 @@ pub const PolarTable = struct {
     /// Side-force coefficient slope, positive for a force along local `+y` with positive beta.
     cy_beta_per_rad: f64 = 0.0,
 
-    fn lifting(self: *const PolarTable) surface.PolarTable {
-        return .{
-            .area_m2 = self.area_m2,
-            .cl = self.cl,
-            .cd = self.cd,
-        };
+    pub fn validate(self: *const PolarTable) contract.ParamCheck {
+        if (validatePolar(self.area_m2, self.cd)) |message| return message;
+        return validateSideForce(self.cy_beta_per_rad);
     }
 
-    pub fn validate(self: *const PolarTable) contract.ParamCheck {
-        if (self.lifting().validate()) |message| return message;
-        if (!contract.isFinite(self.cy_beta_per_rad)) {
-            return "cy_beta_per_rad must be finite";
-        }
-        return null;
+    fn coefficients(self: *const PolarTable, flow: base.Flow) Coefficients {
+        assert(self.area_m2 > 0.0);
+        if (flow.density < 0.0) return .{};
+
+        const cl = self.cl.lookup(flow.alpha());
+        const cd = self.cd.lookup(flow.alpha());
+        const speed = flow.airspeed();
+        const q_s = 0.5 * flow.density * speed * speed * self.area_m2;
+        return .{
+            .lift = q_s * cl.value,
+            .drag = q_s * cd.value,
+            .validity = cl.validity.worst(cd.validity),
+        };
     }
 
     pub fn outputs(
@@ -188,10 +229,10 @@ pub const PolarTable = struct {
         contract.assertFiniteFields(u);
         assert(contract.isFinite(self.cy_beta_per_rad));
         const flow = u.airflow.sample(reference_point);
-        const r = self.lifting().outputs(.{}, surfaceInput(flow), .{});
+        const c = self.coefficients(flow);
         const side_force = dynamicForce(self.area_m2, flow) * self.cy_beta_per_rad *
             flow.beta();
-        return evaluated(r.value, side_force, r.validity);
+        return evaluated(c, side_force);
     }
 };
 
@@ -267,28 +308,41 @@ test "positive beta gives a side force along local +y" {
         .value.wrench.force.y < 0.0);
 }
 
-test "a wing agrees with lift_surface on lift, drag and validity" {
-    const wing = sampleWing();
-    const wing_model: Model = .{ .linear = wing };
-    const surface_model: surface.Model = .{ .linear = wing.lifting() };
-    var rng = base.Rng.init(71);
-    for (0..2000) |_| {
-        const u = flowInput(
-            rng.range(-0.6, 0.6),
-            rng.range(-0.5, 0.5),
-            rng.range(0.0, 80.0),
-            rng.range(0.0, 1.5),
-        );
-        const flow = u.airflow.sample(.{});
-        const a = wing_model.outputs(.{}, u, .{});
-        const b = surface_model.outputs(.{}, surfaceInput(flow), .{});
-        try std.testing.expectEqual(b.validity, a.validity);
-        try std.testing.expectEqual(b.value.lift, -forceOf(a).z);
-        try std.testing.expectEqual(b.value.drag, -forceOf(a).x);
-        if (a.validity != .invalid) {
-            try std.testing.expectEqual(-b.value.drag, forceOf(a).x);
-            try std.testing.expectEqual(-b.value.lift, forceOf(a).z);
-        }
+test "an elliptic wing has induced drag CL^2 / (pi AR)" {
+    var wing = sampleWing();
+    wing.cd0 = 0.0;
+    wing.oswald = 1.0;
+    const m: Model = .{ .linear = wing };
+    const u = flowInput(0.1, 0.0, 25.0, 1.1);
+    const r = m.outputs(.{}, u, .{});
+    const q_s = 0.5 * 1.1 * 25.0 * 25.0 * wing.area_m2;
+    const cl = -forceOf(r).z / q_s;
+    const cdi = -forceOf(r).x / q_s;
+    try std.testing.expectApproxEqRel(cl * cl / (std.math.pi * wing.aspect_ratio), cdi, 1e-12);
+}
+
+test "forces scale with area, density and speed squared" {
+    var rng = base.Rng.init(3);
+    const base_wing = sampleWing();
+    for (0..1000) |_| {
+        const speed = rng.range(1.0, 80.0);
+        const alpha = rng.range(-0.25, 0.25);
+        const density = rng.range(0.5, 1100.0);
+        const u = flowInput(alpha, 0.0, speed, density);
+        const k = rng.range(0.5, 4.0);
+        const one: Model = .{ .linear = base_wing };
+        var bigger = base_wing;
+        bigger.area_m2 *= k;
+        const scaled_area: Model = .{ .linear = bigger };
+
+        const a = one.outputs(.{}, u, .{}).value.wrench.force;
+        const b = scaled_area.outputs(.{}, u, .{}).value.wrench.force;
+        try std.testing.expectApproxEqRel(k * a.x, b.x, 1e-12);
+        try std.testing.expectApproxEqRel(k * a.z, b.z, 1e-12);
+
+        const faster = flowInput(alpha, 0.0, speed * k, density);
+        const c = one.outputs(.{}, faster, .{}).value.wrench.force;
+        try std.testing.expectApproxEqRel(k * k * a.x, c.x, 1e-12);
     }
 }
 
@@ -386,6 +440,14 @@ test "wing parameters are validated" {
     wing.area_m2 = -1.0;
     const negative_area: Model = .{ .linear = wing };
     try std.testing.expectEqualStrings("area_m2 must be positive", negative_area.validate().?);
+
+    wing = sampleWing();
+    wing.oswald = 2.0;
+    const too_efficient: Model = .{ .linear = wing };
+    try std.testing.expectEqualStrings(
+        "oswald above 1.2 is not physical for a single surface",
+        too_efficient.validate().?,
+    );
 
     wing = sampleWing();
     wing.cy_beta_per_rad = std.math.nan(f64);
