@@ -6,9 +6,11 @@
 pub const spatial = @import("spatial.zig");
 pub const inertia = @import("inertia.zig");
 pub const topology = @import("topology.zig");
+pub const kinematics = @import("kinematics.zig");
 
 test {
     _ = @import("spatial.zig");
     _ = @import("inertia.zig");
     _ = @import("topology.zig");
+    _ = @import("kinematics.zig");
 }

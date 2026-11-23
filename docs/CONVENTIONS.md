@@ -248,6 +248,26 @@ that body frame with the fixed chain folded into its transform. Free and spheric
 nonsingular rotational inertia; a revolute body only requires positive inertia about its joint
 axis. Singular inertia is reported, never regularized.
 
+### Kinematics
+
+Forward kinematics composes moving-joint transforms from world to each body and stores
+`world_from_body`, which maps body coordinates to world coordinates. Generalized speeds are
+body-frame spatial speeds: the free joint uses `[linear; angular]` in body coordinates, and the
+spherical joint uses angular velocity in body coordinates. A free joint therefore has
+`q = [position xyz, quaternion wxyz]` and `qdot.position = R(q) * u.linear`; its quaternion rate is
+`Quat.derivative(q, u.angular)`.
+
+A body Jacobian maps the flat speed vector `u` to that body's spatial velocity expressed in body
+coordinates. A wrench `w` at a frame owned by a body projects through the transpose of that
+body's Jacobian:
+
+```
+tau += J_body^T * w_body
+```
+
+`w_body` is the frame wrench shifted to the body frame by the frame's fixed transform. This makes
+`power(w, v_body) = tau · u`.
+
 ## 9. Reserved identifiers
 
 - Generated nodes are named `__x_<n>`. User components and externals may not use the `__x_`
