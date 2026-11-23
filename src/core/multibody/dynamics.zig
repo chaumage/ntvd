@@ -75,7 +75,8 @@ fn writeGeneralizedForce(subspace: kinematics_mod.Subspace, wrench: Wrench6, out
     for (0..subspace.n_cols) |i| out[offset + i] += local[i];
 }
 
-fn accumulateExternal(
+/// Accumulate frame wrenches per owning body, expressed in that body's frame.
+pub fn accumulateBodyWrenches(
     topology: *const Topology,
     wrenches: []const FrameWrench,
     external: *[limits.max_bodies]Wrench6,
@@ -165,7 +166,7 @@ fn runRnea(
     var external: [limits.max_bodies]Wrench6 = undefined;
     var force: [limits.max_bodies]Wrench6 = undefined;
     forwardAcceleration(topology, kinematics, u_dot, &acceleration);
-    accumulateExternal(topology, wrenches, &external);
+    accumulateBodyWrenches(topology, wrenches, &external);
     backwardForces(topology, kinematics, &acceleration, &external, &force, tau);
 }
 

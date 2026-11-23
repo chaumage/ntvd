@@ -9,6 +9,7 @@ pub const topology = @import("topology.zig");
 pub const kinematics = @import("kinematics.zig");
 pub const dynamics = @import("dynamics.zig");
 pub const forward_dynamics = @import("forward_dynamics.zig");
+pub const aba = @import("aba.zig");
 
 test {
     _ = @import("spatial.zig");
@@ -17,4 +18,5 @@ test {
     _ = @import("kinematics.zig");
     _ = @import("dynamics.zig");
     _ = @import("forward_dynamics.zig");
+    _ = @import("aba.zig");
 }

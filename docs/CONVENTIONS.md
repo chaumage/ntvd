@@ -311,6 +311,13 @@ The dense solve partitions the flat `u` layout into solved and prescribed rows. 
 accelerations; the core does not evaluate motion laws. A singular reduced mass matrix is reported
 to the caller with a pivot-ratio diagnostic and is never regularized.
 
+The articulated-body algorithm (ABA) solves the same acceleration problem for trees without
+prescribed joints. It builds articulated inertia operators from the leaves toward the root and
+then propagates accelerations outward, avoiding assembly of the dense mass matrix. Prescribed
+joints remain on the dense path so their reactions are reported by the existing partition.
+ABA uses the same command, external-wrench and singular-reporting conventions as the dense solve;
+it never regularizes a singular articulation.
+
 ## 9. Reserved identifiers
 
 - Generated nodes are named `__x_<n>`. User components and externals may not use the `__x_`
