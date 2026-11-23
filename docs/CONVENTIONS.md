@@ -228,6 +228,26 @@ of frame origin, while a rigid transform rotates it as `R I_C R^T`.
 Rank-deficient inertia is real for point masses and thin bodies. Report it with singularity
 checks; never add an arbitrary epsilon to make an inertia matrix invertible.
 
+### Multibody topology
+
+Frame `0` is world and is massless. Every other frame declares exactly one parent joint and is
+listed parent-before-child, so the graph is a tree. Revolute and prismatic axes are expressed in
+the child frame.
+
+Moving joints consume flat generalized-coordinate offsets:
+
+| Joint | q slots | u slots | q layout |
+|---|---:|---:|---|
+| revolute, prismatic | 1 | 1 | scalar |
+| spherical | 4 | 3 | quaternion, angular velocity |
+| free | 7 | 6 | position and quaternion, linear and angular velocity |
+
+Fixed and locked joints are eliminated. Their inertias are transformed into the nearest moving
+ancestor and composed into a composite rigid body; a moving joint behind a weld is re-parented to
+that body frame with the fixed chain folded into its transform. Free and spherical bodies require
+nonsingular rotational inertia; a revolute body only requires positive inertia about its joint
+axis. Singular inertia is reported, never regularized.
+
 ## 9. Reserved identifiers
 
 - Generated nodes are named `__x_<n>`. User components and externals may not use the `__x_`

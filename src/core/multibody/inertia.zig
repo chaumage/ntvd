@@ -129,6 +129,21 @@ pub const SpatialInertia = struct {
             spatial.mat3Add(self.inertia_at_com, parallelAxis(self.mass_kg, self.com)),
         );
     }
+
+    /// Inertia about a unit axis through `pivot`, both expressed in this frame.
+    ///
+    /// The axis is normalized internally; it only supplies a direction. This is the scalar used to
+    /// validate revolute joints and later to build their joint-space mass-matrix entries.
+    pub fn axisInertia(self: SpatialInertia, axis: Vec3, pivot: Vec3) f64 {
+        assert(check(self) == .valid);
+        assert(axis.isFinite() and pivot.isFinite());
+        const n2 = axis.normSquared();
+        assert(std.math.isFinite(n2) and n2 > 0.0);
+        const unit = axis.scale(1.0 / @sqrt(n2));
+        const offset = self.com.sub(pivot);
+        const at_pivot = spatial.mat3Add(self.inertia_at_com, parallelAxis(self.mass_kg, offset));
+        return unit.dot(spatial.mat3MulVec(at_pivot, unit));
+    }
 };
 
 pub const Check = enum {
@@ -417,4 +432,28 @@ test "singularity detection distinguishes point, collinear and spatial clusters"
     try std.testing.expect(point.isRotationallySingular());
     try std.testing.expect(line.isRotationallySingular());
     try std.testing.expect(!spatial_cluster.isRotationallySingular());
+}
+
+test "axis inertia follows the parallel-axis theorem" {
+    const point = SpatialInertia.fromPointMass(2.0, .{ .x = 1.0, .y = 3.0 });
+    try std.testing.expectApproxEqAbs(
+        18.0,
+        point.axisInertia(.{ .x = 1.0 }, Vec3.zero),
+        tolerance,
+    );
+    try std.testing.expectApproxEqAbs(
+        18.0,
+        point.axisInertia(.{ .x = 2.0 }, Vec3.zero),
+        tolerance,
+    );
+    try std.testing.expectApproxEqAbs(
+        2.0,
+        point.axisInertia(.{ .y = 1.0 }, Vec3.zero),
+        tolerance,
+    );
+    try std.testing.expectApproxEqAbs(
+        0.0,
+        point.axisInertia(.{ .x = 1.0 }, .{ .x = 1.0, .y = 3.0 }),
+        tolerance,
+    );
 }

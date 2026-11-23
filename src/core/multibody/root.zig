@@ -5,8 +5,10 @@
 
 pub const spatial = @import("spatial.zig");
 pub const inertia = @import("inertia.zig");
+pub const topology = @import("topology.zig");
 
 test {
     _ = @import("spatial.zig");
     _ = @import("inertia.zig");
+    _ = @import("topology.zig");
 }
