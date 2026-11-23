@@ -268,6 +268,31 @@ tau += J_body^T * w_body
 `w_body` is the frame wrench shifted to the body frame by the frame's fixed transform. This makes
 `power(w, v_body) = tau · u`.
 
+The **child frame origin is the joint origin**. Revolute and prismatic axes pass through it and are
+expressed in child coordinates. An offset centre of mass is encoded in the inertia's COM offset;
+the child frame is not moved away from the pivot.
+
+### Dynamics
+
+Inverse dynamics uses the equation
+
+```
+tau = M(q) * u_dot + C(q, u) - sum(J_i^T * w_i)
+```
+
+where `w_i` are wrenches applied at frames. They are shifted to the owning body frame before
+projection. World-frame wrenches contribute nothing.
+
+`M(q)` is the dense joint-space mass matrix in flat `u` order. It is assembled with a composite
+rigid-body pass: each moving body's composite inertia includes its welded and moving descendants.
+For each generalized-speed column, the joint motion column is multiplied by that composite inertia
+and the resulting wrench is shifted to each ancestor in turn. `C(q, u)` is inverse dynamics with
+`u_dot = 0` and no applied wrenches.
+
+Gravity is not built into the multibody core. It is supplied as an ordinary frame wrench at the
+body COM. Singular inertia is reported by topology validation and is never regularized in the mass
+matrix or bias.
+
 ## 9. Reserved identifiers
 
 - Generated nodes are named `__x_<n>`. User components and externals may not use the `__x_`

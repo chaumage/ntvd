@@ -31,16 +31,46 @@ pub const Subspace = struct {
         assert(speeds.len >= self.n_cols);
         var linear = Vec3.zero;
         var angular = Vec3.zero;
-        for (0..self.n_cols) |column| {
-            const speed = speeds[column];
-            linear.x += self.data[0][column] * speed;
-            linear.y += self.data[1][column] * speed;
-            linear.z += self.data[2][column] * speed;
-            angular.x += self.data[3][column] * speed;
-            angular.y += self.data[4][column] * speed;
-            angular.z += self.data[5][column] * speed;
+        for (0..self.n_cols) |column_index| {
+            const speed = speeds[column_index];
+            linear.x += self.data[0][column_index] * speed;
+            linear.y += self.data[1][column_index] * speed;
+            linear.z += self.data[2][column_index] * speed;
+            angular.x += self.data[3][column_index] * speed;
+            angular.y += self.data[4][column_index] * speed;
+            angular.z += self.data[5][column_index] * speed;
         }
         return .{ .linear = linear, .angular = angular };
+    }
+
+    /// One motion column, expressed in the joint's child frame.
+    pub fn column(self: Subspace, index: usize) Motion6 {
+        assert(index < self.n_cols);
+        return .{
+            .linear = .{
+                .x = self.data[0][index],
+                .y = self.data[1][index],
+                .z = self.data[2][index],
+            },
+            .angular = .{
+                .x = self.data[3][index],
+                .y = self.data[4][index],
+                .z = self.data[5][index],
+            },
+        };
+    }
+
+    /// The transpose action `S^T w`, written to `out[0..n_cols]`.
+    pub fn generalizedForce(self: Subspace, wrench: Wrench6, out: []f64) void {
+        assert(out.len >= self.n_cols);
+        for (0..self.n_cols) |column_index| {
+            out[column_index] = self.data[0][column_index] * wrench.force.x +
+                self.data[1][column_index] * wrench.force.y +
+                self.data[2][column_index] * wrench.force.z +
+                self.data[3][column_index] * wrench.moment.x +
+                self.data[4][column_index] * wrench.moment.y +
+                self.data[5][column_index] * wrench.moment.z;
+        }
     }
 };
 
@@ -173,21 +203,6 @@ pub fn jointMotion(joint: Joint, u: []const f64) Motion6 {
     return motionSubspace(joint).motion(u[offset .. offset + count]);
 }
 
-fn subspaceColumn(subspace: Subspace, column: usize) Motion6 {
-    return .{
-        .linear = .{
-            .x = subspace.data[0][column],
-            .y = subspace.data[1][column],
-            .z = subspace.data[2][column],
-        },
-        .angular = .{
-            .x = subspace.data[3][column],
-            .y = subspace.data[4][column],
-            .z = subspace.data[5][column],
-        },
-    };
-}
-
 fn initializeRoot(out: *Kinematics, n_u: usize) void {
     out.world_from_body[0] = .identity;
     out.body_velocity[0] = .zero;
@@ -225,7 +240,7 @@ fn evaluateBody(
     for (0..topology.n_u) |column| {
         var motion = inverse.transformMotion(out.jacobian[parent][column]);
         if (column >= first and column < last) {
-            motion = motion.add(subspaceColumn(subspace, column - first));
+            motion = motion.add(subspace.column(column - first));
         }
         out.jacobian[body_index][column] = motion;
     }
