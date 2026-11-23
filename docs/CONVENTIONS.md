@@ -211,6 +211,23 @@ a_point = classic.linear + alpha x r + omega x (omega x r)
 The dual cross products used by recursive dynamics are defined so that
 `power(crossMotion(v, m), w) = -power(m, crossWrench(v, w))`.
 
+A `SpatialInertia` stores mass `m`, the COM offset `c` from the current frame origin expressed in
+that frame, and the full symmetric inertia `I_C` about the COM in that frame. Its linear-first
+matrix maps motion to wrench:
+
+```
+I_spatial = [ m I3,        -m [c]x                         ]
+            [ m [c]x,      I_C + m (|c|^2 I3 - c c^T)      ]
+```
+
+The lower-right block applies the parallel-axis theorem, and the whole matrix is symmetric.
+A point mass is stored with zero rotational inertia about its COM. Welded inertias are composed
+about a common origin by moving each inertia to the combined COM; `I_C` is unchanged by a change
+of frame origin, while a rigid transform rotates it as `R I_C R^T`.
+
+Rank-deficient inertia is real for point masses and thin bodies. Report it with singularity
+checks; never add an arbitrary epsilon to make an inertia matrix invertible.
+
 ## 9. Reserved identifiers
 
 - Generated nodes are named `__x_<n>`. User components and externals may not use the `__x_`

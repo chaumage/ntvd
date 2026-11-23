@@ -44,6 +44,34 @@ pub fn mat3Transpose(m: Mat3) Mat3 {
     };
 }
 
+pub fn mat3Identity() Mat3 {
+    return .{
+        .{ 1.0, 0.0, 0.0 },
+        .{ 0.0, 1.0, 0.0 },
+        .{ 0.0, 0.0, 1.0 },
+    };
+}
+
+pub fn mat3Zero() Mat3 {
+    return @splat(@splat(0.0));
+}
+
+pub fn mat3Add(a: Mat3, b: Mat3) Mat3 {
+    return mat3Map2(a, b, add2);
+}
+
+pub fn mat3Sub(a: Mat3, b: Mat3) Mat3 {
+    return mat3Map2(a, b, sub2);
+}
+
+pub fn mat3Scale(a: Mat3, k: f64) Mat3 {
+    var out: Mat3 = undefined;
+    for (0..3) |i| {
+        for (0..3) |j| out[i][j] = a[i][j] * k;
+    }
+    return out;
+}
+
 pub fn mat6FromBlocks(m00: Mat3, m01: Mat3, m10: Mat3, m11: Mat3) Mat6 {
     var out: Mat6 = undefined;
     for (0..3) |i| {
@@ -185,13 +213,13 @@ pub const Transform = struct {
     pub fn motionMatrix(self: Transform) Mat6 {
         const r = mat3FromRotation(self.rotation);
         const shift = mat3Mul(skew(self.translation), r);
-        return mat6FromBlocks(r, shift, zeroMat3(), r);
+        return mat6FromBlocks(r, shift, mat3Zero(), r);
     }
 
     pub fn wrenchMatrix(self: Transform) Mat6 {
         const r = mat3FromRotation(self.rotation);
         const shift = mat3Mul(skew(self.translation), r);
-        return mat6FromBlocks(r, zeroMat3(), shift, r);
+        return mat6FromBlocks(r, mat3Zero(), shift, r);
     }
 
     pub fn isFinite(self: Transform) bool {
@@ -218,13 +246,13 @@ pub fn crossWrench(v: Motion6, w: Wrench6) Wrench6 {
 pub fn crossMotionMatrix(v: Motion6) Mat6 {
     const omega = skew(v.angular);
     const linear = skew(v.linear);
-    return mat6FromBlocks(omega, linear, zeroMat3(), omega);
+    return mat6FromBlocks(omega, linear, mat3Zero(), omega);
 }
 
 pub fn crossWrenchMatrix(v: Motion6) Mat6 {
     const omega = skew(v.angular);
     const linear = skew(v.linear);
-    return mat6FromBlocks(omega, zeroMat3(), linear, omega);
+    return mat6FromBlocks(omega, mat3Zero(), linear, omega);
 }
 
 /// Classical acceleration of the frame origin, from spatial velocity and acceleration.
@@ -240,11 +268,7 @@ pub fn pointAcceleration(v: Motion6, a: Motion6, offset: Vec3) Vec3 {
     return origin.add(tangential).add(centrifugal);
 }
 
-fn zeroMat3() Mat3 {
-    return @splat(@splat(0.0));
-}
-
-fn mat3FromRotation(r: Rotation) Mat3 {
+pub fn mat3FromRotation(r: Rotation) Mat3 {
     return .{
         r.m[0..3].*,
         r.m[3..6].*,
@@ -252,7 +276,7 @@ fn mat3FromRotation(r: Rotation) Mat3 {
     };
 }
 
-fn mat3Mul(a: Mat3, b: Mat3) Mat3 {
+pub fn mat3Mul(a: Mat3, b: Mat3) Mat3 {
     var out: Mat3 = undefined;
     for (0..3) |i| {
         for (0..3) |j| {
@@ -262,6 +286,22 @@ fn mat3Mul(a: Mat3, b: Mat3) Mat3 {
         }
     }
     return out;
+}
+
+fn mat3Map2(a: Mat3, b: Mat3, comptime f: fn (f64, f64) f64) Mat3 {
+    var out: Mat3 = undefined;
+    for (0..3) |i| {
+        for (0..3) |j| out[i][j] = f(a[i][j], b[i][j]);
+    }
+    return out;
+}
+
+fn add2(a: f64, b: f64) f64 {
+    return a + b;
+}
+
+fn sub2(a: f64, b: f64) f64 {
+    return a - b;
 }
 
 // ---------------------------------------------------------------------------------------

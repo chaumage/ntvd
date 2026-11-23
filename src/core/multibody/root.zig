@@ -4,7 +4,9 @@
 //! remain in `components`; the multibody core owns no aerodynamics or control policy.
 
 pub const spatial = @import("spatial.zig");
+pub const inertia = @import("inertia.zig");
 
 test {
     _ = @import("spatial.zig");
+    _ = @import("inertia.zig");
 }
