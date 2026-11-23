@@ -23,6 +23,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const base = @import("base");
 const components = @import("components");
+const multibody = @import("multibody");
 const contract = components.contract;
 const flow_supply = components.flow_supply;
 const frame_transform = components.frame_transform;
@@ -32,6 +33,7 @@ const storage_mod = @import("storage.zig");
 const path = @import("path.zig");
 const Diagnostic = @import("diagnostic.zig").Diagnostic;
 
+const mb_topology = multibody.topology;
 const limits = base.limits;
 const Spec = spec_mod.Spec;
 const Plan = plan_mod.Plan;
@@ -68,6 +70,13 @@ pub const CompileError = error{
     BodyHasNoAttitude,
     RigidAttachmentNotWrench,
     RigidAttachmentToNonBody,
+    InvalidMultibody,
+    TooManyMultibodyFrames,
+    TooManyMultibodyJoints,
+    TooManyMultibodyStates,
+    DuplicateMultibodyName,
+    UnknownMultibodyFrame,
+    BadMultibodyInitialState,
 };
 
 /// A connection with all names resolved and its frame transform decided, if any.
@@ -90,6 +99,25 @@ comptime {
     if (@alignOf(contract.PortType) > storage_mod.alignment) {
         @compileError("PortType alignment exceeds storage");
     }
+}
+
+const MultibodyCounts = struct {
+    q: usize = 0,
+    u: usize = 0,
+    attitudes: usize = 0,
+};
+
+/// Upper-bound state counts from the spec alone, so `measure` stays total for invalid input.
+fn multibodyCounts(mb_spec: spec_mod.MultibodySpec) MultibodyCounts {
+    var result: MultibodyCounts = .{};
+    for (mb_spec.joints) |joint| {
+        if (!mb_topology.isMoving(joint.kind, joint.mode)) continue;
+        const counts = mb_topology.dof(joint.kind);
+        result.q += counts.q;
+        result.u += counts.u;
+        if (joint.kind == .spherical or joint.kind == .free) result.attitudes += 1;
+    }
+    return result;
 }
 
 /// Counts and byte size of one plan. `usize` so the size can be computed before any ceiling
@@ -136,6 +164,11 @@ pub fn compileInto(
     const links = carver.take(Link, layout.n_links);
     const initial_state = carver.take(f64, layout.n_states);
     const attitude_states = carver.take(u16, layout.n_attitude_states);
+    const multibody_plan = if (spec.multibody != null) carver.takeOne(plan_mod.MultibodyPlan) else null;
+    const mb_frame_wrenches = carver.take(
+        plan_mod.MultibodyFrameWrench,
+        if (spec.multibody) |mb_spec| mb_spec.frame_wrenches.len else 0,
+    );
     const resolved = carver.take(Resolved, layout.n_links);
     const waiting = carver.take(u16, layout.n_nodes);
     const placed = carver.take(bool, layout.n_nodes);
@@ -150,6 +183,7 @@ pub fn compileInto(
         .links = links,
         .initial_state = initial_state,
         .attitude_states = attitude_states,
+        .multibody = multibody_plan,
         .n_externals = @intCast(layout.n_externals),
         .n_external_slots = @intCast(layout.n_external_slots),
         .n_nodes = @intCast(layout.n_nodes),
@@ -159,7 +193,16 @@ pub fn compileInto(
     };
 
     try buildExternals(spec, plan, diag);
-    try buildNodes(spec, plan, initial_state, attitude_states, diag);
+    const state_cursor = try buildNodes(spec, plan, initial_state, attitude_states, diag);
+    try buildMultibody(
+        spec,
+        plan,
+        initial_state,
+        attitude_states,
+        mb_frame_wrenches,
+        state_cursor,
+        diag,
+    );
     const body = try findBody(spec, diag);
     try checkRigidAttachments(spec, diag);
     const n = try buildResolved(spec, plan, body, resolved, diag);
@@ -187,6 +230,13 @@ fn measure(spec: *const Spec) Layout {
             if (p.ptype.quantity == .quaternion) n_attitude_states += 1;
         }
     }
+    var n_mb_frame_wrenches: usize = 0;
+    if (spec.multibody) |mb_spec| {
+        const mb_counts = multibodyCounts(mb_spec);
+        n_states += mb_counts.q + mb_counts.u;
+        n_attitude_states += mb_counts.attitudes;
+        n_mb_frame_wrenches = mb_spec.frame_wrenches.len;
+    }
     var n_external_slots: usize = 0;
     for (spec.externals) |ext| n_external_slots += @as(usize, externalType(ext).width());
 
@@ -213,6 +263,8 @@ fn measure(spec: *const Spec) Layout {
     sizer.add(Link, n_links);
     sizer.add(f64, n_states);
     sizer.add(u16, n_attitude_states);
+    if (spec.multibody != null) sizer.add(plan_mod.MultibodyPlan, 1);
+    sizer.add(plan_mod.MultibodyFrameWrench, n_mb_frame_wrenches);
     sizer.add(Resolved, n_links);
     sizer.add(u16, n_nodes);
     sizer.add(bool, n_nodes);
@@ -339,7 +391,7 @@ fn buildNodes(
     initial_state: []f64,
     attitude_states: []u16,
     diag: *Diagnostic,
-) CompileError!void {
+) CompileError!u16 {
     var state_cursor: u16 = 0;
     var out_cursor: u16 = 0;
     for (spec.components, 0..) |cs, i| {
@@ -380,11 +432,11 @@ fn buildNodes(
         state_cursor += state_slots;
         out_cursor += out_slots;
     }
-    assert(state_cursor == plan.n_states);
-    fillAttitudeStates(plan, spec.components.len, attitude_states);
+    _ = fillAttitudeStates(plan, spec.components.len, attitude_states);
+    return state_cursor;
 }
 
-fn fillAttitudeStates(plan: *const Plan, n_authored: usize, out: []u16) void {
+fn fillAttitudeStates(plan: *const Plan, n_authored: usize, out: []u16) usize {
     var cursor: usize = 0;
     for (plan.nodes[0..n_authored]) |*node| {
         const sig = node.component.signature();
@@ -394,7 +446,340 @@ fn fillAttitudeStates(plan: *const Plan, n_authored: usize, out: []u16) void {
             cursor += 1;
         }
     }
-    assert(cursor == out.len);
+    return cursor;
+}
+
+fn findMultibodyFrame(mb_spec: spec_mod.MultibodySpec, name: []const u8) ?u16 {
+    for (mb_spec.frames, 0..) |frame, i| {
+        if (std.mem.eql(u8, frame.name, name)) return @intCast(i);
+    }
+    return null;
+}
+
+fn findMultibodyJoint(mb_spec: spec_mod.MultibodySpec, name: []const u8) ?u16 {
+    for (mb_spec.joints, 0..) |joint, i| {
+        if (std.mem.eql(u8, joint.name, name)) return @intCast(i);
+    }
+    return null;
+}
+
+fn externalSource(
+    plan: *const Plan,
+    name: []const u8,
+    expected_width: u8,
+    diag: *Diagnostic,
+) CompileError!u16 {
+    const index = plan.externalIndex(name) orelse {
+        diag.set("multibody external '{s}' is not declared", .{name});
+        return error.InvalidMultibody;
+    };
+    const pt = plan.external_ptypes[index];
+    if (pt.width() != expected_width) {
+        diag.set("multibody external '{s}' needs {d} slots, has {d}", .{
+            name, expected_width, pt.width(),
+        });
+        return error.InvalidMultibody;
+    }
+    return index;
+}
+
+fn reportMultibodyProblem(
+    frames: []const spec_mod.MultibodyFrameSpec,
+    joints: []const spec_mod.MultibodyJointSpec,
+    problem: mb_topology.Diagnostic,
+    diag: *Diagnostic,
+) void {
+    if (problem.frame) |index| {
+        if (index < frames.len) {
+            diag.set("multibody frame '{s}': {s}", .{
+                frames[index].name, @tagName(problem.code),
+            });
+            return;
+        }
+    }
+    if (problem.joint) |index| {
+        if (index < joints.len) {
+            diag.set("multibody joint '{s}': {s}", .{
+                joints[index].name, @tagName(problem.code),
+            });
+            return;
+        }
+    }
+    diag.set("multibody topology: {s}", .{@tagName(problem.code)});
+}
+
+fn validateMultibodyInitialState(
+    mb_spec: spec_mod.MultibodySpec,
+    diag: *Diagnostic,
+) CompileError!void {
+    for (mb_spec.joints) |joint| {
+        const counts = mb_topology.dof(joint.kind);
+        const expected_q: usize = if (mb_topology.isMoving(joint.kind, joint.mode)) counts.q else 0;
+        const expected_u: usize = if (mb_topology.isMoving(joint.kind, joint.mode)) counts.u else 0;
+        if (joint.initial_q.len != expected_q or joint.initial_u.len != expected_u) {
+            diag.set("multibody joint '{s}' needs {d} initial q and {d} initial u values", .{
+                joint.name, expected_q, expected_u,
+            });
+            return error.BadMultibodyInitialState;
+        }
+        for (joint.initial_q) |value| {
+            if (!std.math.isFinite(value)) {
+                diag.set("multibody joint '{s}' has a non-finite initial q", .{joint.name});
+                return error.BadMultibodyInitialState;
+            }
+        }
+        for (joint.initial_u) |value| {
+            if (!std.math.isFinite(value)) {
+                diag.set("multibody joint '{s}' has a non-finite initial u", .{joint.name});
+                return error.BadMultibodyInitialState;
+            }
+        }
+        if (joint.kind == .spherical or joint.kind == .free) {
+            if (!mb_topology.isMoving(joint.kind, joint.mode)) continue;
+            const quaternion_offset: usize = if (joint.kind == .free) 3 else 0;
+            const q = base.Quat{
+                .w = joint.initial_q[quaternion_offset],
+                .x = joint.initial_q[quaternion_offset + 1],
+                .y = joint.initial_q[quaternion_offset + 2],
+                .z = joint.initial_q[quaternion_offset + 3],
+            };
+            if (base.Quat.normalized(q) == null) {
+                diag.set("multibody joint '{s}' has a zero initial attitude", .{joint.name});
+                return error.BadMultibodyInitialState;
+            }
+        }
+    }
+}
+
+fn validateMultibodySources(
+    spec: *const Spec,
+    plan: *const Plan,
+    diag: *Diagnostic,
+) CompileError!void {
+    for (spec.multibody.?.joints) |joint| {
+        const counts = mb_topology.dof(joint.kind);
+        if (joint.mode == .torque_driven) {
+            const name = joint.command_external orelse {
+                diag.set("torque-driven joint '{s}' needs a command external", .{joint.name});
+                return error.InvalidMultibody;
+            };
+            _ = try externalSource(plan, name, @intCast(counts.u), diag);
+        }
+        if (joint.mode == .prescribed) {
+            const name = joint.prescribed_acceleration_external orelse {
+                diag.set("prescribed joint '{s}' needs an acceleration external", .{joint.name});
+                return error.InvalidMultibody;
+            };
+            _ = try externalSource(plan, name, @intCast(counts.u), diag);
+        }
+    }
+    for (spec.multibody.?.frame_wrenches) |wrench| {
+        const index = plan.externalIndex(wrench.external) orelse {
+            diag.set("multibody external '{s}' is not declared", .{wrench.external});
+            return error.InvalidMultibody;
+        };
+        const pt = plan.external_ptypes[index];
+        if (pt.shape != .wrench or pt.quantity != .wrench or pt.width() != 6) {
+            diag.set("multibody frame wrench external '{s}' must be a wrench", .{wrench.external});
+            return error.InvalidMultibody;
+        }
+    }
+}
+
+fn copyMultibodyInitialState(
+    topology: *const mb_topology.Topology,
+    mb_spec: spec_mod.MultibodySpec,
+    mb_plan: *const plan_mod.MultibodyPlan,
+    initial_state: []f64,
+    attitude_states: []u16,
+    attitude_cursor: usize,
+    diag: *Diagnostic,
+) CompileError!void {
+    var q_cursor: usize = mb_plan.q_offset;
+    var u_cursor: usize = mb_plan.u_offset;
+    var attitudes = attitude_cursor;
+    for (topology.joints[0..topology.n_joints]) |joint| {
+        const spec_index = findMultibodyJoint(mb_spec, joint.name.slice()) orelse unreachable;
+        const source = mb_spec.joints[spec_index];
+        const q_count: usize = joint.q_count;
+        const u_count: usize = joint.u_count;
+
+        var q: [7]f64 = @splat(0.0);
+        @memcpy(q[0..q_count], source.initial_q);
+        if (joint.kind == .spherical or joint.kind == .free) {
+            const offset: usize = if (joint.kind == .free) 3 else 0;
+            const unit = base.Quat.normalized(.{
+                .w = q[offset],
+                .x = q[offset + 1],
+                .y = q[offset + 2],
+                .z = q[offset + 3],
+            }).?;
+            q[offset] = unit.w;
+            q[offset + 1] = unit.x;
+            q[offset + 2] = unit.y;
+            q[offset + 3] = unit.z;
+            attitude_states[attitudes] = @intCast(q_cursor + offset);
+            attitudes += 1;
+        }
+        @memcpy(initial_state[q_cursor..][0..q_count], q[0..q_count]);
+        @memcpy(initial_state[u_cursor..][0..u_count], source.initial_u);
+        q_cursor += q_count;
+        u_cursor += u_count;
+    }
+    if (q_cursor != mb_plan.u_offset or u_cursor != initial_state.len) {
+        diag.set("internal multibody state layout mismatch", .{});
+        return error.InvalidMultibody;
+    }
+    if (attitudes != attitude_states.len) {
+        diag.set("internal multibody attitude layout mismatch", .{});
+        return error.InvalidMultibody;
+    }
+}
+
+fn buildMultibody(
+    spec: *const Spec,
+    plan: *Plan,
+    initial_state: []f64,
+    attitude_states: []u16,
+    mb_frame_wrenches: []plan_mod.MultibodyFrameWrench,
+    state_cursor: u16,
+    diag: *Diagnostic,
+) CompileError!void {
+    const attitude_cursor = fillAttitudeStates(plan, spec.components.len, attitude_states);
+    const mb_spec = spec.multibody orelse {
+        assert(state_cursor == plan.n_states);
+        assert(attitude_cursor == attitude_states.len);
+        assert(mb_frame_wrenches.len == 0);
+        return;
+    };
+    if (mb_spec.frames.len == 0 or mb_spec.frames.len > mb_topology.limits.max_frames) {
+        diag.set("multibody tree needs between 1 and {d} frames, has {d}", .{
+            mb_topology.limits.max_frames, mb_spec.frames.len,
+        });
+        return error.TooManyMultibodyFrames;
+    }
+    if (mb_spec.joints.len > mb_topology.limits.max_joints) {
+        diag.set("multibody tree supports at most {d} joints, has {d}", .{
+            mb_topology.limits.max_joints, mb_spec.joints.len,
+        });
+        return error.TooManyMultibodyJoints;
+    }
+    const counts = multibodyCounts(mb_spec);
+    if (counts.q > mb_topology.limits.max_q or counts.u > mb_topology.limits.max_u) {
+        diag.set("multibody tree has {d} q and {d} u values, over the {d}/{d} limit", .{
+            counts.q, counts.u, mb_topology.limits.max_q, mb_topology.limits.max_u,
+        });
+        return error.TooManyMultibodyStates;
+    }
+    try validateMultibodyInitialState(mb_spec, diag);
+    try validateMultibodySources(spec, plan, diag);
+
+    var frames: [mb_topology.limits.max_frames]mb_topology.FrameInput = undefined;
+    var joints: [mb_topology.limits.max_joints]mb_topology.JointInput = undefined;
+
+    for (mb_spec.frames, 0..) |frame, i| {
+        _ = try makeName(frame.name, "multibody frame", diag);
+        for (mb_spec.frames[0..i]) |other| {
+            if (std.mem.eql(u8, other.name, frame.name)) {
+                diag.set("multibody frame '{s}' is declared twice", .{frame.name});
+                return error.DuplicateMultibodyName;
+            }
+        }
+        frames[i] = .{ .name = frame.name, .inertia = frame.inertia };
+    }
+    for (mb_spec.joints, 0..) |joint, i| {
+        _ = try makeName(joint.name, "multibody joint", diag);
+        for (mb_spec.joints[0..i]) |other| {
+            if (std.mem.eql(u8, other.name, joint.name)) {
+                diag.set("multibody joint '{s}' is declared twice", .{joint.name});
+                return error.DuplicateMultibodyName;
+            }
+        }
+        const parent = findMultibodyFrame(mb_spec, joint.parent) orelse {
+            diag.set("joint '{s}' has unknown parent frame '{s}'", .{ joint.name, joint.parent });
+            return error.UnknownMultibodyFrame;
+        };
+        const child = findMultibodyFrame(mb_spec, joint.child) orelse {
+            diag.set("joint '{s}' has unknown child frame '{s}'", .{ joint.name, joint.child });
+            return error.UnknownMultibodyFrame;
+        };
+        joints[i] = .{
+            .name = joint.name,
+            .kind = joint.kind,
+            .mode = joint.mode,
+            .parent = parent,
+            .child = child,
+            .parent_from_child = joint.parent_from_child,
+            .axis_child = joint.axis_child,
+        };
+    }
+
+    const input: mb_topology.Input = .{
+        .frames = frames[0..mb_spec.frames.len],
+        .joints = joints[0..mb_spec.joints.len],
+    };
+    if (mb_topology.validate(input)) |problem| {
+        reportMultibodyProblem(mb_spec.frames, mb_spec.joints, problem, diag);
+        return error.InvalidMultibody;
+    }
+    const topology = mb_topology.build(input);
+
+    const mb_plan = plan.multibody.?;
+    mb_plan.* = .{
+        .topology = topology,
+        .q_offset = state_cursor,
+        .u_offset = state_cursor + topology.n_q,
+        .frame_wrenches = mb_frame_wrenches,
+    };
+    for (topology.joints[0..topology.n_joints]) |joint| {
+        const spec_index = findMultibodyJoint(mb_spec, joint.name.slice()).?;
+        const source = mb_spec.joints[spec_index];
+        if (joint.mode == .torque_driven) {
+            const external = try externalSource(
+                plan,
+                source.command_external.?,
+                @intCast(joint.u_count),
+                diag,
+            );
+            for (0..joint.u_count) |local| {
+                mb_plan.tau_sources[joint.u_offset + local] = .{
+                    .external = external,
+                    .present = true,
+                };
+            }
+        }
+        if (joint.mode == .prescribed) {
+            const external = try externalSource(
+                plan,
+                source.prescribed_acceleration_external.?,
+                @intCast(joint.u_count),
+                diag,
+            );
+            for (0..joint.u_count) |local| {
+                mb_plan.prescribed_sources[joint.u_offset + local] = .{
+                    .external = external,
+                    .present = true,
+                };
+            }
+        }
+    }
+    for (mb_spec.frame_wrenches, 0..) |wrench, i| {
+        const frame_index = findMultibodyFrame(mb_spec, wrench.frame).?;
+        mb_frame_wrenches[i] = .{
+            .frame = frame_index,
+            .external = plan.externalIndex(wrench.external).?,
+        };
+    }
+
+    try copyMultibodyInitialState(
+        &mb_plan.topology,
+        mb_spec,
+        mb_plan,
+        initial_state,
+        attitude_states,
+        attitude_cursor,
+        diag,
+    );
 }
 
 fn copyInitialState(
@@ -2477,5 +2862,174 @@ test "a supplied airflow spec fits exactly in bytesNeeded" {
     try std.testing.expectError(
         error.BufferTooSmall,
         compileInto(storage[0 .. needed - 1], &spec, &diag),
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// Explicit multibody specs
+// ---------------------------------------------------------------------------------------
+
+const MbInertia = multibody.inertia.SpatialInertia;
+const MbFrame = spec_mod.MultibodyFrameSpec;
+const MbJoint = spec_mod.MultibodyJointSpec;
+const MbWrench = spec_mod.MultibodyWrenchSpec;
+
+const mb_chassis_inertia = MbInertia.fromRigidBody(2.0, .{}, .{
+    .{ 2.0, 0.0, 0.0 },
+    .{ 0.0, 2.0, 0.0 },
+    .{ 0.0, 0.0, 2.0 },
+});
+const mb_payload_inertia = MbInertia.fromPointMass(1.0, .{});
+const mb_motor_inertia = MbInertia.fromPointMass(1.0, .{ .y = 1.0 });
+
+const mb_root_q = [_]f64{ 1.0, 2.0, 3.0, 2.0, 0.0, 0.0, 0.0 };
+const mb_zero_u = [_]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+const mb_motor_q = [_]f64{0.5};
+const mb_motor_u = [_]f64{0.2};
+
+const mb_frames = [_]MbFrame{
+    .{ .name = "world" },
+    .{ .name = "chassis", .inertia = mb_chassis_inertia },
+    .{ .name = "payload", .inertia = mb_payload_inertia },
+    .{ .name = "motor", .inertia = mb_motor_inertia },
+};
+
+const mb_joints = [_]MbJoint{
+    .{
+        .name = "root",
+        .kind = .free,
+        .mode = .free,
+        .parent = "world",
+        .child = "chassis",
+        .initial_q = &mb_root_q,
+        .initial_u = &mb_zero_u,
+    },
+    .{
+        .name = "weld",
+        .kind = .fixed,
+        .mode = .fixed,
+        .parent = "chassis",
+        .child = "payload",
+        .parent_from_child = .{ .translation = .{ .y = 0.5 } },
+    },
+    .{
+        .name = "tilt",
+        .kind = .revolute,
+        .mode = .torque_driven,
+        .parent = "chassis",
+        .child = "motor",
+        .axis_child = .{ .z = 1.0 },
+        .initial_q = &mb_motor_q,
+        .initial_u = &mb_motor_u,
+        .command_external = "tau",
+    },
+};
+
+const mb_externals = [_]ExternalSpec{
+    .{ .name = "tau", .dim = base.dim.moment },
+    .{
+        .name = "w",
+        .dim = .{},
+        .shape = .wrench,
+        .quantity = .wrench,
+        .frame = .body,
+    },
+};
+
+const test_mb_frame_wrenches = [_]MbWrench{
+    .{ .frame = "motor", .external = "w" },
+};
+
+fn multibodySpec() Spec {
+    return .{
+        .components = &.{},
+        .externals = &mb_externals,
+        .multibody = .{
+            .frames = &mb_frames,
+            .joints = &mb_joints,
+            .frame_wrenches = &test_mb_frame_wrenches,
+        },
+    };
+}
+
+test "a multibody spec compiles into plan states and topology" {
+    const spec = multibodySpec();
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const mb = plan.multibody.?;
+
+    try std.testing.expectEqual(@as(usize, 0), plan.nodes.len);
+    try std.testing.expectEqual(@as(u16, 15), plan.n_states);
+    try std.testing.expectEqual(@as(u16, 0), mb.q_offset);
+    try std.testing.expectEqual(@as(u16, 8), mb.u_offset);
+    try std.testing.expectEqual(@as(u16, 8), mb.topology.n_q);
+    try std.testing.expectEqual(@as(u16, 7), mb.topology.n_u);
+    try std.testing.expectEqual(@as(u16, 2), mb.topology.n_joints);
+    try std.testing.expectEqual(@as(u16, 3), mb.topology.n_bodies);
+
+    try std.testing.expectEqual(@as(usize, 1), plan.attitude_states.len);
+    try std.testing.expectEqual(@as(u16, 3), plan.attitude_states[0]);
+    try std.testing.expectEqual(@as(f64, 1.0), plan.initial_state[3]);
+    try std.testing.expectEqual(@as(f64, 0.0), plan.initial_state[4]);
+    try std.testing.expectEqual(@as(f64, 0.5), plan.initial_state[7]);
+    try std.testing.expectEqual(@as(f64, 0.2), plan.initial_state[14]);
+
+    try std.testing.expect(mb.tau_sources[6].present);
+    try std.testing.expectEqual(@as(u16, 0), mb.tau_sources[6].external);
+    try std.testing.expect(!mb.tau_sources[0].present);
+    try std.testing.expectEqual(@as(usize, 1), mb.frame_wrenches.len);
+    try std.testing.expectEqual(@as(u16, 3), mb.frame_wrenches[0].frame);
+    try std.testing.expectEqual(@as(u16, 1), mb.frame_wrenches[0].external);
+}
+
+test "a multibody plan fits exactly in bytesNeeded" {
+    const spec = multibodySpec();
+    const needed = bytesNeeded(&spec);
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    _ = try compileInto(storage[0..needed], &spec, &diag);
+    try std.testing.expectError(
+        error.BufferTooSmall,
+        compileInto(storage[0 .. needed - 1], &spec, &diag),
+    );
+}
+
+test "legacy specs have no compiled multibody tree" {
+    const spec: Spec = .{ .components = &.{
+        .{ .name = "body", .component = body_6dof },
+    } };
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    try std.testing.expect(plan.multibody == null);
+}
+
+test "invalid multibody topology is reported" {
+    var bad_frames = mb_frames;
+    bad_frames[0].inertia = mb_chassis_inertia;
+    var spec = multibodySpec();
+    spec.multibody.?.frames = &bad_frames;
+
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(
+        error.InvalidMultibody,
+        compileForTest(&spec, &storage, &diag),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "world_has_inertia") != null);
+}
+
+test "bad multibody initial state is reported" {
+    var bad_joints = mb_joints;
+    bad_joints[0].initial_q = mb_root_q[0..6];
+    var spec = multibodySpec();
+    spec.multibody.?.joints = &bad_joints;
+
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(
+        error.BadMultibodyInitialState,
+        compileForTest(&spec, &storage, &diag),
     );
 }

@@ -21,8 +21,15 @@ pub const ExternalSpec = spec.ExternalSpec;
 pub const Placement = spec.Placement;
 pub const Attachment = spec.Attachment;
 pub const Component = spec.Component;
+pub const MultibodySpec = spec.MultibodySpec;
+pub const MultibodyFrameSpec = spec.MultibodyFrameSpec;
+pub const MultibodyJointSpec = spec.MultibodyJointSpec;
+pub const MultibodyWrenchSpec = spec.MultibodyWrenchSpec;
 
 pub const Plan = plan.Plan;
+pub const MultibodyPlan = plan.MultibodyPlan;
+pub const MultibodyExternalSource = plan.MultibodyExternalSource;
+pub const MultibodyFrameWrench = plan.MultibodyFrameWrench;
 pub const Workspace = plan.Workspace;
 
 /// Alignment every plan and workspace buffer must satisfy.

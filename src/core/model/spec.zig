@@ -14,8 +14,10 @@
 
 const base = @import("base");
 const components = @import("components");
+const multibody = @import("multibody");
 
 const contract = components.contract;
+const mb_topology = multibody.topology;
 
 pub const Component = components.Component;
 
@@ -72,8 +74,55 @@ pub const ConnectionSpec = struct {
     attachment: Attachment = .signal,
 };
 
+/// A frame in an explicitly declared multibody tree. `frames[0]` is the static world frame.
+pub const MultibodyFrameSpec = struct {
+    name: []const u8,
+    /// Inertia attached at this frame's origin, expressed in this frame. Welded inertias are
+    /// merged by the multibody topology compiler.
+    inertia: ?multibody.inertia.SpatialInertia = null,
+};
+
+/// A mobilizer between two declared frames. Joint order follows frame order at compile time.
+pub const MultibodyJointSpec = struct {
+    name: []const u8,
+    kind: mb_topology.JointKind,
+    mode: mb_topology.DriveMode,
+    parent: []const u8,
+    child: []const u8,
+    parent_from_child: multibody.spatial.Transform = .identity,
+    /// Unit direction for revolute and prismatic joints, expressed in the child frame.
+    axis_child: base.Vec3 = .{},
+
+    /// Initial generalized coordinates in joint order: scalar for revolute/prismatic,
+    /// quaternion for spherical, position followed by quaternion for free.
+    initial_q: []const f64 = &.{},
+    /// Initial generalized speeds in joint order.
+    initial_u: []const f64 = &.{},
+
+    /// External supplying the actuator command. Required for torque-driven joints, ignored
+    /// elsewhere. Scalar for revolute/prismatic, 3-vector moment for spherical.
+    command_external: ?[]const u8 = null,
+    /// External supplying prescribed generalized acceleration. Required for prescribed joints.
+    prescribed_acceleration_external: ?[]const u8 = null,
+};
+
+/// Maps an external wrench signal to a declared multibody frame. The wrench is expressed in
+/// that frame at its origin, with slots ordered force xyz then moment xyz.
+pub const MultibodyWrenchSpec = struct {
+    frame: []const u8,
+    external: []const u8,
+};
+
+pub const MultibodySpec = struct {
+    frames: []const MultibodyFrameSpec,
+    joints: []const MultibodyJointSpec,
+    frame_wrenches: []const MultibodyWrenchSpec = &.{},
+};
+
 pub const Spec = struct {
     components: []const ComponentSpec,
     externals: []const ExternalSpec = &.{},
     connections: []const ConnectionSpec = &.{},
+    /// Opt-in reduced-coordinate multibody tree. Existing single-body specs leave this null.
+    multibody: ?MultibodySpec = null,
 };

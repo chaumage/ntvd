@@ -29,6 +29,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const base = @import("base");
 const components = @import("components");
+const multibody = @import("multibody");
 const path = @import("path.zig");
 const storage_mod = @import("storage.zig");
 
@@ -80,6 +81,30 @@ pub const Node = struct {
     inputs: [limits.max_ports]InputWiring,
 };
 
+/// A flat `u` DOF that reads its applied value from one external signal.
+pub const MultibodyExternalSource = struct {
+    external: u16 = 0,
+    present: bool = false,
+};
+
+/// One external wrench and the frame in which it is expressed.
+pub const MultibodyFrameWrench = struct {
+    frame: multibody.topology.FrameIndex,
+    external: u16,
+};
+
+/// Compiled multibody tree, its flat state layout and its signal sources.
+pub const MultibodyPlan = struct {
+    topology: multibody.topology.Topology,
+    q_offset: u16,
+    u_offset: u16,
+    frame_wrenches: []MultibodyFrameWrench,
+    /// Actuator commands indexed by flat `u`. Free DOFs have `present = false`.
+    tau_sources: [multibody.topology.limits.max_u]MultibodyExternalSource = @splat(.{}),
+    /// Prescribed accelerations indexed by flat `u`.
+    prescribed_sources: [multibody.topology.limits.max_u]MultibodyExternalSource = @splat(.{}),
+};
+
 /// Only the first `n_*` entries of each array are meaningful. The arrays themselves are carved
 /// from the caller's storage by `compileInto`.
 pub const Plan = struct {
@@ -97,6 +122,8 @@ pub const Plan = struct {
     initial_state: []const f64,
     /// State slots holding quaternions, normalized after each accepted step.
     attitude_states: []u16,
+    /// Optional reduced-coordinate tree compiled from `Spec.multibody`.
+    multibody: ?*MultibodyPlan = null,
 
     n_externals: u16,
     /// Total slots occupied by all externals; the first component output follows them.
@@ -351,6 +378,9 @@ comptime {
     if (@alignOf(Node) > storage_alignment) @compileError("Node alignment exceeds storage");
     if (@alignOf(Link) > storage_alignment) @compileError("Link alignment exceeds storage");
     if (@alignOf(Validity) > storage_alignment) @compileError("Validity alignment exceeds storage");
+    if (@alignOf(MultibodyPlan) > storage_alignment) {
+        @compileError("MultibodyPlan alignment exceeds storage");
+    }
 }
 
 fn allFinite(values: []const f64) bool {

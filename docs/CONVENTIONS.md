@@ -318,6 +318,14 @@ joints remain on the dense path so their reactions are reported by the existing 
 ABA uses the same command, external-wrench and singular-reporting conventions as the dense solve;
 it never regularizes a singular articulation.
 
+An explicit `Spec.multibody` tree is opt-in. Its compiled topology is stored in the immutable
+`Plan`; its generalized coordinates and speeds are appended to the flat state vector as `q`, then
+`u`, after ordinary component states. Free and spherical joint quaternions are recorded as
+attitude states and normalized after accepted integration steps. Torque commands, prescribed
+accelerations and frame wrenches are read from declared external signals, so force elements can be
+introduced later without changing the solver conventions. Legacy single-body specs have no
+compiled multibody tree and keep their existing behavior.
+
 ## 9. Reserved identifiers
 
 - Generated nodes are named `__x_<n>`. User components and externals may not use the `__x_`
