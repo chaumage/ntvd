@@ -13,6 +13,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const base = @import("base");
+const multibody = @import("multibody");
 const model = @import("model");
 const storage = model.storage;
 
@@ -130,6 +131,7 @@ fn normalizeAttitudes(plan: *const Plan, state: []f64) StepError!void {
 /// Comfortably larger than any integration fixture; the exact size is `bytesNeeded(spec)`.
 const test_plan_bytes = 256 * 1024;
 const test_ws_bytes = 8 * 1024;
+const test_mb_ws_bytes = 512 * 1024;
 
 test "rk4 is fourth-order accurate" {
     var plan_storage: [test_plan_bytes]u8 align(storage.alignment) = undefined;
@@ -430,4 +432,211 @@ test "the body stays readable when the mount signal is broken" {
         plan.derivatives(&x, &built.ws.model, &dx),
     );
     for (dx) |value| try std.testing.expectEqual(@as(f64, 0.0), value);
+}
+
+// ---------------------------------------------------------------------------------------
+// Explicit multibody plans
+// ---------------------------------------------------------------------------------------
+
+const mb_free = struct {
+    const n_states = 13;
+    const inertia = multibody.inertia.SpatialInertia.fromRigidBody(2.0, .{}, .{
+        .{ 2.0, 0.0, 0.0 },
+        .{ 0.0, 2.0, 0.0 },
+        .{ 0.0, 0.0, 2.0 },
+    });
+    const q0 = [_]f64{ 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
+    const root_u = [_]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+
+    const frames = [_]model.MultibodyFrameSpec{
+        .{ .name = "world" },
+        .{ .name = "body", .inertia = inertia },
+    };
+    const joints = [_]model.MultibodyJointSpec{.{
+        .name = "root",
+        .kind = .free,
+        .mode = .free,
+        .parent = "world",
+        .child = "body",
+        .initial_q = &q0,
+        .initial_u = &root_u,
+    }};
+    const externals = [_]model.ExternalSpec{.{
+        .name = "w",
+        .dim = base.dim.force,
+        .shape = .wrench,
+        .quantity = .wrench,
+        .frame = .body,
+    }};
+    const wrenches = [_]model.MultibodyWrenchSpec{.{ .frame = "body", .external = "w" }};
+
+    const Built = struct { plan: *const Plan, ws: *Workspace };
+
+    fn build(
+        plan_storage: storage.Buffer,
+        ws_storage: storage.Buffer,
+        diag: *model.Diagnostic,
+    ) !Built {
+        const spec: model.Spec = .{
+            .components = &.{},
+            .externals = &externals,
+            .multibody = .{
+                .frames = &frames,
+                .joints = &joints,
+                .frame_wrenches = &wrenches,
+            },
+        };
+        const plan = try model.compileInto(plan_storage, &spec, diag);
+        return .{ .plan = plan, .ws = Workspace.into(plan, ws_storage) };
+    }
+};
+
+test "rk4 integrates a multibody free body under a frame wrench" {
+    var plan_storage: [test_plan_bytes]u8 align(storage.alignment) = undefined;
+    var ws_storage: [test_mb_ws_bytes]u8 align(storage.alignment) = undefined;
+    var diag: model.Diagnostic = .{};
+    const built = try mb_free.build(&plan_storage, &ws_storage, &diag);
+    const plan = built.plan;
+    const t_end = 0.2;
+    const steps: usize = 200;
+    const dt = t_end / @as(f64, @floatFromInt(steps));
+
+    var force_state: [mb_free.n_states]f64 = undefined;
+    plan.copyInitialState(&force_state);
+    const force = [_]f64{ 2.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    for (0..steps) |_| {
+        try std.testing.expectEqual(
+            Validity.valid,
+            try rk4Step(plan, &force_state, &force, dt, built.ws),
+        );
+    }
+    try std.testing.expectApproxEqAbs(1.0 * t_end, force_state[7], 1.0e-9);
+    try std.testing.expectApproxEqAbs(0.5 * 1.0 * t_end * t_end, force_state[0], 1.0e-9);
+
+    var moment_state: [mb_free.n_states]f64 = undefined;
+    plan.copyInitialState(&moment_state);
+    const moment = [_]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 4.0 };
+    for (0..steps) |_| {
+        try std.testing.expectEqual(
+            Validity.valid,
+            try rk4Step(plan, &moment_state, &moment, dt, built.ws),
+        );
+    }
+    const expected = base.Quat.fromEuler(0.0, 0.0, 0.5 * 2.0 * t_end * t_end);
+    try std.testing.expectApproxEqAbs(expected.w, moment_state[3], 1.0e-8);
+    try std.testing.expectApproxEqAbs(expected.z, moment_state[6], 1.0e-8);
+    try std.testing.expectApproxEqAbs(1.0, @sqrt(normSquared(.{
+        .w = moment_state[3],
+        .x = moment_state[4],
+        .y = moment_state[5],
+        .z = moment_state[6],
+    })), 1.0e-9);
+}
+
+const mb_milestone = struct {
+    const n_states = 15;
+    const chassis = multibody.inertia.SpatialInertia.fromRigidBody(2.0, .{}, .{
+        .{ 2.0, 0.0, 0.0 },
+        .{ 0.0, 2.0, 0.0 },
+        .{ 0.0, 0.0, 2.0 },
+    });
+    const payload = multibody.inertia.SpatialInertia.fromPointMass(1.0, .{});
+    const motor = multibody.inertia.SpatialInertia.fromPointMass(1.0, .{ .y = 1.0 });
+    const root_q = [_]f64{ 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
+    const root_u = [_]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    const tilt_q = [_]f64{0.0};
+    const tilt_u = [_]f64{0.0};
+
+    const frames = [_]model.MultibodyFrameSpec{
+        .{ .name = "world" },
+        .{ .name = "chassis", .inertia = chassis },
+        .{ .name = "payload", .inertia = payload },
+        .{ .name = "motor", .inertia = motor },
+    };
+    const joints = [_]model.MultibodyJointSpec{
+        .{
+            .name = "root",
+            .kind = .free,
+            .mode = .free,
+            .parent = "world",
+            .child = "chassis",
+            .initial_q = &root_q,
+            .initial_u = &root_u,
+        },
+        .{
+            .name = "weld",
+            .kind = .fixed,
+            .mode = .fixed,
+            .parent = "chassis",
+            .child = "payload",
+            .parent_from_child = .{ .translation = .{ .y = 0.5 } },
+        },
+        .{
+            .name = "tilt",
+            .kind = .revolute,
+            .mode = .torque_driven,
+            .parent = "chassis",
+            .child = "motor",
+            .axis_child = .{ .z = 1.0 },
+            .initial_q = &tilt_q,
+            .initial_u = &tilt_u,
+            .command_external = "tau",
+        },
+    };
+    const externals = [_]model.ExternalSpec{.{
+        .name = "tau",
+        .dim = base.dim.moment,
+    }};
+
+    const Built = struct { plan: *const Plan, ws: *Workspace };
+
+    fn build(
+        plan_storage: storage.Buffer,
+        ws_storage: storage.Buffer,
+        diag: *model.Diagnostic,
+    ) !Built {
+        const spec: model.Spec = .{
+            .components = &.{},
+            .externals = &externals,
+            .multibody = .{
+                .frames = &frames,
+                .joints = &joints,
+            },
+        };
+        const plan = try model.compileInto(plan_storage, &spec, diag);
+        return .{ .plan = plan, .ws = Workspace.into(plan, ws_storage) };
+    }
+};
+
+test "rk4 integrates the tilting-motor milestone through the plan" {
+    var plan_storage: [test_plan_bytes]u8 align(storage.alignment) = undefined;
+    var ws_storage: [test_mb_ws_bytes]u8 align(storage.alignment) = undefined;
+    var diag: model.Diagnostic = .{};
+    const built = try mb_milestone.build(&plan_storage, &ws_storage, &diag);
+    const plan = built.plan;
+
+    var x: [mb_milestone.n_states]f64 = undefined;
+    plan.copyInitialState(&x);
+    const ext = [_]f64{1.0};
+    for (0..100) |_| {
+        try std.testing.expectEqual(
+            Validity.valid,
+            try rk4Step(plan, &x, &ext, 1.0e-3, built.ws),
+        );
+    }
+    for (x) |value| try std.testing.expect(std.math.isFinite(value));
+
+    // Internal motor torque accelerates the motor relative to the chassis and pushes the free
+    // chassis the other way; both are visible in the flat multibody state.
+    try std.testing.expect(x[7] > 0.0);
+    try std.testing.expect(x[14] > 0.0);
+    try std.testing.expect(x[0] > 0.0);
+
+    const attitude = base.Quat{
+        .w = x[3],
+        .x = x[4],
+        .y = x[5],
+        .z = x[6],
+    };
+    try std.testing.expectApproxEqAbs(1.0, @sqrt(normSquared(attitude)), 1.0e-9);
 }

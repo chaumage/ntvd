@@ -30,6 +30,7 @@ pub const Plan = plan.Plan;
 pub const MultibodyPlan = plan.MultibodyPlan;
 pub const MultibodyExternalSource = plan.MultibodyExternalSource;
 pub const MultibodyFrameWrench = plan.MultibodyFrameWrench;
+pub const MultibodyWorkspace = plan.MultibodyWorkspace;
 pub const Workspace = plan.Workspace;
 
 /// Alignment every plan and workspace buffer must satisfy.

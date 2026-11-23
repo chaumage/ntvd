@@ -323,7 +323,12 @@ An explicit `Spec.multibody` tree is opt-in. Its compiled topology is stored in 
 `u`, after ordinary component states. Free and spherical joint quaternions are recorded as
 attitude states and normalized after accepted integration steps. Torque commands, prescribed
 accelerations and frame wrenches are read from declared external signals, so force elements can be
-introduced later without changing the solver conventions. Legacy single-body specs have no
+introduced later without changing the solver conventions. `Plan.rhs` evaluates the dense multibody
+solve for the same flat state and externals, writes `q_dot = derivativeQ(q, u)` and `u_dot` into the
+appended state slots, and lets RK4 integrate them with the usual attitude renormalization. Invalid
+kinematic state, invalid external values or a singular solve make the step invalid, zero every
+multibody derivative and keep the returned state finite; the solver never regularizes the mass
+matrix. ABA remains internal and is not dispatched from `Plan`. Legacy single-body specs have no
 compiled multibody tree and keep their existing behavior.
 
 ## 9. Reserved identifiers

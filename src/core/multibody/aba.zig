@@ -295,7 +295,9 @@ pub fn forwardDynamicsAba(
 
         const schur = mat6Sub(articulated[i], outerProduct(joint_columns[i], inverse, n));
         const inertia_bias = wrenchFromArray(spatial.mat6MulVec(schur, motionArray(coriolis[i])));
-        const force_bias = wrenchFromArray(multiplyColumns(joint_columns[i], inverse, joint_force[i], n));
+        const force_bias = wrenchFromArray(
+            multiplyColumns(joint_columns[i], inverse, joint_force[i], n),
+        );
         const pa = pA[i].add(inertia_bias).add(force_bias);
 
         const parent = body.parent_body.?;

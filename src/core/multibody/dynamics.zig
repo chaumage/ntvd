@@ -69,7 +69,12 @@ fn inertiaWrench(inertia: SpatialInertia, motion: Motion6) Wrench6 {
     };
 }
 
-fn writeGeneralizedForce(subspace: kinematics_mod.Subspace, wrench: Wrench6, out: []f64, offset: usize) void {
+fn writeGeneralizedForce(
+    subspace: kinematics_mod.Subspace,
+    wrench: Wrench6,
+    out: []f64,
+    offset: usize,
+) void {
     var local: [6]f64 = undefined;
     subspace.generalizedForce(wrench, &local);
     for (0..subspace.n_cols) |i| out[offset + i] += local[i];

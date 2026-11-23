@@ -398,7 +398,11 @@ fn freeState(position: Vec3, attitude: Quat) [topology_mod.limits.max_q]f64 {
     return q;
 }
 
-fn jacobianMotion(kinematics: *const Kinematics, body: topology_mod.BodyIndex, u: []const f64) Motion6 {
+fn jacobianMotion(
+    kinematics: *const Kinematics,
+    body: topology_mod.BodyIndex,
+    u: []const f64,
+) Motion6 {
     var result = Motion6.zero;
     for (0..u.len) |column| {
         result = result.add(kinematics.jacobian[body][column].scale(u[column]));
@@ -503,7 +507,8 @@ test "revolute joint rotates about its child axis" {
     var kinematics: Kinematics = undefined;
 
     evaluate(&topology, &q, &u, &kinematics);
-    try expectVec(.{ .x = 0.0, .y = 1.0, .z = 0.0 }, kinematics.joint_transform[1].rotation.apply(.{ .x = 1.0 }));
+    const direction = kinematics.joint_transform[1].rotation.apply(.{ .x = 1.0 });
+    try expectVec(.{ .x = 0.0, .y = 1.0, .z = 0.0 }, direction);
     try expectVec(.{ .x = 0.5, .y = 0.0, .z = 0.0 }, kinematics.joint_transform[1].translation);
     try expectMotion(.{ .angular = .{ .z = 1.0 } }, kinematics.joint_motion[1]);
     try expectMotion(kinematics.joint_motion[1], kinematics.body_velocity[2]);
@@ -647,7 +652,10 @@ test "wrench projection produces generalized forces" {
         .force = .{ .x = 1.0, .y = 2.0, .z = 3.0 },
         .moment = .{ .x = 4.0, .y = 5.0, .z = 6.0 },
     }, &tau);
-    for (0..6) |i| try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(i + 1)), tau[i], tolerance);
+    for (0..6) |i| {
+        const expected: f64 = @floatFromInt(i + 1);
+        try std.testing.expectApproxEqAbs(expected, tau[i], tolerance);
+    }
 }
 
 test "wrench at a welded frame shifts its moment into the body" {
@@ -745,7 +753,8 @@ test "state validation rejects malformed q and u" {
     bad_q[4] = 0.0;
     bad_q[5] = 0.0;
     bad_q[6] = 0.0;
-    try std.testing.expectEqual(StateCode.invalid_quaternion, validateState(&topology, &bad_q, &u).?);
+    const state = validateState(&topology, &bad_q, &u).?;
+    try std.testing.expectEqual(StateCode.invalid_quaternion, state);
 }
 
 test "non-unit quaternion is normalized on use without mutating q" {

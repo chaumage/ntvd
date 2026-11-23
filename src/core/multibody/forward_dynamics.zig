@@ -334,7 +334,15 @@ test "constant force gives a = F / m" {
     var u_dot: [limits.max_u]f64 = @splat(0.0);
     var reactions: [limits.max_u]f64 = @splat(0.0);
 
-    const result = solve(&topology, &kinematics, &command, &prescribed, &wrenches, &u_dot, &reactions);
+    const result = solve(
+        &topology,
+        &kinematics,
+        &command,
+        &prescribed,
+        &wrenches,
+        &u_dot,
+        &reactions,
+    );
     try std.testing.expect(!result.singular);
     try expectValue(3.0, u_dot[0]);
     for (1..6) |i| try expectValue(0.0, u_dot[i]);
@@ -369,7 +377,15 @@ test "off-center force gives linear and angular acceleration" {
     var reactions: [limits.max_u]f64 = @splat(0.0);
     var residual: [limits.max_u]f64 = @splat(0.0);
 
-    const result = solve(&topology, &kinematics, &command, &prescribed, &wrenches, &u_dot, &reactions);
+    const result = solve(
+        &topology,
+        &kinematics,
+        &command,
+        &prescribed,
+        &wrenches,
+        &u_dot,
+        &reactions,
+    );
     try std.testing.expect(!result.singular);
     try expectValue(1.0, u_dot[0]);
     try expectValue(-1.0, u_dot[5]);
@@ -422,7 +438,15 @@ test "gravity is an ordinary external wrench" {
     var u_dot: [limits.max_u]f64 = @splat(0.0);
     var reactions: [limits.max_u]f64 = @splat(0.0);
 
-    const result = solve(&topology, &kinematics, &command, &prescribed, &wrenches, &u_dot, &reactions);
+    const result = solve(
+        &topology,
+        &kinematics,
+        &command,
+        &prescribed,
+        &wrenches,
+        &u_dot,
+        &reactions,
+    );
     try std.testing.expect(!result.singular);
     try expectValue(-g, u_dot[1]);
 }
@@ -480,7 +504,15 @@ test "mixed free, torque-driven and prescribed drive modes agree with inverse dy
     var reactions: [limits.max_u]f64 = @splat(0.0);
     var residual: [limits.max_u]f64 = @splat(0.0);
 
-    const result = solve(&topology, &kinematics, &command, &prescribed, &wrenches, &u_dot, &reactions);
+    const result = solve(
+        &topology,
+        &kinematics,
+        &command,
+        &prescribed,
+        &wrenches,
+        &u_dot,
+        &reactions,
+    );
     try std.testing.expect(!result.singular);
     try std.testing.expect(result.pivot_ratio > 0.0);
     try std.testing.expect(std.math.isFinite(result.pivot_ratio));

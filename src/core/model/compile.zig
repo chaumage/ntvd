@@ -164,7 +164,10 @@ pub fn compileInto(
     const links = carver.take(Link, layout.n_links);
     const initial_state = carver.take(f64, layout.n_states);
     const attitude_states = carver.take(u16, layout.n_attitude_states);
-    const multibody_plan = if (spec.multibody != null) carver.takeOne(plan_mod.MultibodyPlan) else null;
+    const multibody_plan = if (spec.multibody != null)
+        carver.takeOne(plan_mod.MultibodyPlan)
+    else
+        null;
     const mb_frame_wrenches = carver.take(
         plan_mod.MultibodyFrameWrench,
         if (spec.multibody) |mb_spec| mb_spec.frame_wrenches.len else 0,
@@ -574,6 +577,10 @@ fn validateMultibodySources(
         }
     }
     for (spec.multibody.?.frame_wrenches) |wrench| {
+        if (findMultibodyFrame(spec.multibody.?, wrench.frame) == null) {
+            diag.set("frame wrench names unknown frame '{s}'", .{wrench.frame});
+            return error.InvalidMultibody;
+        }
         const index = plan.externalIndex(wrench.external) orelse {
             diag.set("multibody external '{s}' is not declared", .{wrench.external});
             return error.InvalidMultibody;
@@ -671,6 +678,12 @@ fn buildMultibody(
         });
         return error.TooManyMultibodyStates;
     }
+    if (mb_spec.frame_wrenches.len > mb_topology.limits.max_bodies) {
+        diag.set("multibody tree supports at most {d} frame wrenches, has {d}", .{
+            mb_topology.limits.max_bodies, mb_spec.frame_wrenches.len,
+        });
+        return error.InvalidMultibody;
+    }
     try validateMultibodyInitialState(mb_spec, diag);
     try validateMultibodySources(spec, plan, diag);
 
@@ -744,6 +757,7 @@ fn buildMultibody(
             for (0..joint.u_count) |local| {
                 mb_plan.tau_sources[joint.u_offset + local] = .{
                     .external = external,
+                    .slot = @intCast(local),
                     .present = true,
                 };
             }
@@ -758,6 +772,7 @@ fn buildMultibody(
             for (0..joint.u_count) |local| {
                 mb_plan.prescribed_sources[joint.u_offset + local] = .{
                     .external = external,
+                    .slot = @intCast(local),
                     .present = true,
                 };
             }
@@ -1645,6 +1660,7 @@ const ExternalSpec = spec_mod.ExternalSpec;
 
 const test_plan_bytes = 256 * 1024;
 const test_ws_bytes = 8 * 1024;
+const test_mb_ws_bytes = 512 * 1024;
 
 const gain2: spec_mod.Component = .{ .gain = .{ .linear = .{ .k = 2.0 } } };
 const mass1: spec_mod.Component = .{ .point_mass = .{ .rigid = .{ .mass_kg = 1.0 } } };
@@ -2870,6 +2886,7 @@ test "a supplied airflow spec fits exactly in bytesNeeded" {
 // ---------------------------------------------------------------------------------------
 
 const MbInertia = multibody.inertia.SpatialInertia;
+const MbDynamicsFrameWrench = multibody.dynamics.FrameWrench;
 const MbFrame = spec_mod.MultibodyFrameSpec;
 const MbJoint = spec_mod.MultibodyJointSpec;
 const MbWrench = spec_mod.MultibodyWrenchSpec;
@@ -3031,5 +3048,233 @@ test "bad multibody initial state is reported" {
     try std.testing.expectError(
         error.BadMultibodyInitialState,
         compileForTest(&spec, &storage, &diag),
+    );
+}
+
+test "a frame wrench on an unknown frame is reported" {
+    const bad_wrenches = [_]MbWrench{
+        .{ .frame = "missing", .external = "w" },
+    };
+    var spec = multibodySpec();
+    spec.multibody.?.frame_wrenches = &bad_wrenches;
+
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(
+        error.InvalidMultibody,
+        compileForTest(&spec, &storage, &diag),
+    );
+}
+
+const mb_reference_tolerance = 1.0e-9;
+
+const MbReferenceDerivatives = struct {
+    q_dot: [multibody.topology.limits.max_q]f64 = @splat(0.0),
+    u_dot: [multibody.topology.limits.max_u]f64 = @splat(0.0),
+};
+
+fn referenceMultibodyRhs(
+    plan: *const Plan,
+    x: []const f64,
+    externals: []const f64,
+) MbReferenceDerivatives {
+    const mb = plan.multibody.?;
+    const topology = &mb.topology;
+    const q = x[mb.q_offset..][0..topology.n_q];
+    const u = x[mb.u_offset..][0..topology.n_u];
+
+    var kinematics: multibody.kinematics.Kinematics = undefined;
+    multibody.kinematics.evaluate(topology, q, u, &kinematics);
+
+    var tau: [multibody.topology.limits.max_u]f64 = @splat(0.0);
+    var prescribed: [multibody.topology.limits.max_u]f64 = @splat(0.0);
+    for (0..topology.n_u) |i| {
+        const source = mb.tau_sources[i];
+        if (source.present) {
+            tau[i] = externals[plan.external_offsets[source.external] + source.slot];
+        }
+        const accel_source = mb.prescribed_sources[i];
+        if (accel_source.present) {
+            const offset = plan.external_offsets[accel_source.external];
+            prescribed[i] = externals[offset + accel_source.slot];
+        }
+    }
+
+    var frame_wrenches: [multibody.topology.limits.max_bodies]MbDynamicsFrameWrench = undefined;
+    for (mb.frame_wrenches, 0..) |source, i| {
+        const offset: usize = plan.external_offsets[source.external];
+        frame_wrenches[i] = .{
+            .frame = source.frame,
+            .wrench = .{
+                .force = .{
+                    .x = externals[offset],
+                    .y = externals[offset + 1],
+                    .z = externals[offset + 2],
+                },
+                .moment = .{
+                    .x = externals[offset + 3],
+                    .y = externals[offset + 4],
+                    .z = externals[offset + 5],
+                },
+            },
+        };
+    }
+
+    var result: MbReferenceDerivatives = .{};
+    var reactions: [multibody.topology.limits.max_u]f64 = @splat(0.0);
+    _ = multibody.forward_dynamics.forwardDynamics(
+        topology,
+        &kinematics,
+        &tau,
+        &prescribed,
+        frame_wrenches[0..mb.frame_wrenches.len],
+        &result.u_dot,
+        &reactions,
+    );
+    multibody.kinematics.derivativeQ(topology, q, u, &result.q_dot);
+    return result;
+}
+
+fn expectMbSlicesClose(expected: []const f64, actual: []const f64) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |e, a| {
+        try std.testing.expectApproxEqAbs(e, a, mb_reference_tolerance);
+    }
+}
+
+test "plan rhs matches direct multibody forward dynamics" {
+    const spec = multibodySpec();
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var ws_storage: [test_mb_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+
+    var x: [15]f64 = undefined;
+    plan.copyInitialState(&x);
+    var externals: [7]f64 = @splat(0.0);
+    externals[0] = 2.0;
+    externals[1] = 3.0;
+    externals[4] = 5.0;
+    var dx: [15]f64 = @splat(std.math.nan(f64));
+
+    const validity = plan.rhs(&x, &externals, ws, &dx);
+    try std.testing.expectEqual(base.Validity.valid, validity);
+
+    const reference = referenceMultibodyRhs(plan, &x, &externals);
+    const mb = plan.multibody.?;
+    try expectMbSlicesClose(reference.q_dot[0..mb.topology.n_q], dx[0..mb.topology.n_q]);
+    try expectMbSlicesClose(reference.u_dot[0..mb.topology.n_u], dx[mb.u_offset..]);
+    try std.testing.expectApproxEqAbs(
+        @as(f64, 0.2),
+        dx[mb.q_offset + 7],
+        mb_reference_tolerance,
+    );
+}
+
+test "invalid multibody inputs yield finite zero derivatives" {
+    const spec = multibodySpec();
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var ws_storage: [test_mb_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+
+    var x: [15]f64 = undefined;
+    plan.copyInitialState(&x);
+    var externals: [7]f64 = @splat(0.0);
+    externals[0] = std.math.nan(f64);
+    var dx: [15]f64 = @splat(std.math.nan(f64));
+
+    const validity = plan.rhs(&x, &externals, ws, &dx);
+    try std.testing.expectEqual(base.Validity.invalid, validity);
+    try std.testing.expect(!ws.multibody.?.state_valid);
+    for (dx) |value| {
+        try std.testing.expect(std.math.isFinite(value));
+        try std.testing.expectEqual(@as(f64, 0.0), value);
+    }
+
+    externals[0] = 0.0;
+    x[3] = std.math.nan(f64);
+    const state_validity = plan.rhs(&x, &externals, ws, &dx);
+    try std.testing.expectEqual(base.Validity.invalid, state_validity);
+    for (dx) |value| {
+        try std.testing.expect(std.math.isFinite(value));
+        try std.testing.expectEqual(@as(f64, 0.0), value);
+    }
+}
+
+test "legacy plan rhs leaves multibody scratch unused" {
+    const spec: Spec = .{ .components = &.{
+        .{ .name = "body", .component = body_6dof },
+    } };
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var ws_storage: [test_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+    try std.testing.expect(ws.multibody == null);
+
+    var x: [13]f64 = undefined;
+    plan.copyInitialState(&x);
+    const externals: [0]f64 = .{};
+    var dx: [13]f64 = undefined;
+    try std.testing.expectEqual(
+        base.Validity.valid,
+        plan.rhs(&x, &externals, ws, &dx),
+    );
+}
+
+const mb_prescribed_frames = [_]MbFrame{
+    .{ .name = "world" },
+    .{ .name = "link", .inertia = MbInertia.fromPointMass(1.0, .{ .y = 1.0 }) },
+};
+const mb_prescribed_q = [_]f64{0.0};
+const mb_prescribed_u = [_]f64{0.0};
+const mb_prescribed_joints = [_]MbJoint{.{
+    .name = "drive",
+    .kind = .revolute,
+    .mode = .prescribed,
+    .parent = "world",
+    .child = "link",
+    .axis_child = .{ .z = 1.0 },
+    .initial_q = &mb_prescribed_q,
+    .initial_u = &mb_prescribed_u,
+    .prescribed_acceleration_external = "a",
+}};
+const mb_prescribed_externals = [_]ExternalSpec{.{
+    .name = "a",
+    .dim = base.dim.acceleration,
+}};
+
+test "a prescribed multibody acceleration reaches the plan rhs" {
+    const spec: Spec = .{
+        .components = &.{},
+        .externals = &mb_prescribed_externals,
+        .multibody = .{
+            .frames = &mb_prescribed_frames,
+            .joints = &mb_prescribed_joints,
+        },
+    };
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var ws_storage: [test_mb_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+    const mb = plan.multibody.?;
+    try std.testing.expect(mb.prescribed_sources[0].present);
+    try std.testing.expect(!mb.tau_sources[0].present);
+
+    var x: [2]f64 = undefined;
+    plan.copyInitialState(&x);
+    const externals = [_]f64{3.0};
+    var dx: [2]f64 = @splat(std.math.nan(f64));
+    try std.testing.expectEqual(base.Validity.valid, plan.rhs(&x, &externals, ws, &dx));
+    try std.testing.expectEqual(@as(f64, 0.0), dx[0]);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), dx[1], mb_reference_tolerance);
+    try std.testing.expectApproxEqAbs(
+        @as(f64, 3.0),
+        ws.multibody.?.reactions[0],
+        mb_reference_tolerance,
     );
 }
