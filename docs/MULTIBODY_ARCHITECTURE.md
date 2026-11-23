@@ -117,12 +117,16 @@ Implementation proceeds in layers, each independently testable:
 5. Inverse dynamics and mass matrix: RNEA and CRBA.
 6. Open-tree forward dynamics: a dense solve first, then ABA as an optimization.
 7. Plan integration: multibody `q` and `u` alongside ordinary component states.
-8. Force elements: aerodynamics, thrusters and controllers contribute wrenches or `tau`.
+8. Force elements: ordinary components contribute wrenches or `tau` through signal paths.
 9. Constraints: loops, couplers and projected coordinate corrections after integration.
 
 Force elements remain ordinary components. Their wrenches are accumulated per frame and
 projected through the joint Jacobians. The multibody solve then computes `u_dot`; generalized
-positions are advanced from `u`, with quaternion normalization where needed.
+positions are advanced from `u`, with quaternion normalization where needed. A component local
+wrench is expressed in the component frame and is placed on the multibody frame by the component
+placement. External wrenches and commands are already in the expected frame/slots. Uniform
+gravity is configured on `MultibodySpec.gravity_world` and injected at runtime as an equivalent
+body-origin wrench per massive body using current body attitude and composite mass/COM.
 
 ## 6. First milestone
 

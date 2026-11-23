@@ -207,6 +207,7 @@ pub fn compileInto(
         diag,
     );
     const body = try findBody(spec, diag);
+    try checkMultibodyAttachments(spec, diag);
     try checkRigidAttachments(spec, diag);
     const n = try buildResolved(spec, plan, body, resolved, diag);
     assert(n == plan.n_links);
@@ -466,24 +467,154 @@ fn findMultibodyJoint(mb_spec: spec_mod.MultibodySpec, name: []const u8) ?u16 {
     return null;
 }
 
-fn externalSource(
-    plan: *const Plan,
-    name: []const u8,
-    expected_width: u8,
+const MbExpectation = struct {
+    dim: base.Dim,
+    shape: contract.Shape,
+    quantity: contract.Quantity,
+    label: []const u8,
+};
+
+const MbResolvedWrench = struct {
+    signal: plan_mod.MultibodySignal,
+    transform: frame_transform.Apply,
+};
+
+fn commandExpectation(joint: spec_mod.MultibodyJointSpec) ?MbExpectation {
+    return switch (joint.kind) {
+        .revolute => .{
+            .dim = base.dim.moment,
+            .shape = .scalar,
+            .quantity = .scalar,
+            .label = "a scalar moment",
+        },
+        .prismatic => .{
+            .dim = base.dim.force,
+            .shape = .scalar,
+            .quantity = .scalar,
+            .label = "a scalar force",
+        },
+        .spherical => .{
+            .dim = base.dim.moment,
+            .shape = .vec3,
+            .quantity = .moment,
+            .label = "a moment vector",
+        },
+        .free => .{
+            .dim = .{},
+            .shape = .wrench,
+            .quantity = .wrench,
+            .label = "a wrench",
+        },
+        else => null,
+    };
+}
+
+fn prescribedExpectation(joint: spec_mod.MultibodyJointSpec) ?MbExpectation {
+    return switch (joint.kind) {
+        .revolute, .prismatic => .{
+            .dim = base.dim.acceleration,
+            .shape = .scalar,
+            .quantity = .scalar,
+            .label = "a scalar acceleration",
+        },
+        .spherical => .{
+            .dim = base.dim.acceleration,
+            .shape = .vec3,
+            .quantity = .acceleration,
+            .label = "an acceleration vector",
+        },
+        else => null,
+    };
+}
+
+fn checkMbSourceType(
+    endpoint: SpecEndpoint,
+    expected: MbExpectation,
+    text: []const u8,
     diag: *Diagnostic,
-) CompileError!u16 {
-    const index = plan.externalIndex(name) orelse {
-        diag.set("multibody external '{s}' is not declared", .{name});
+) CompileError!void {
+    const pt = endpoint.ptype;
+    const dim_ok = expected.shape == .wrench or pt.dim.eql(expected.dim);
+    if (pt.shape == expected.shape and pt.quantity == expected.quantity and dim_ok) {
+        return;
+    }
+    diag.set("multibody source '{s}' needs {s}", .{ text, expected.label });
+    return error.InvalidMultibody;
+}
+
+fn resolveMbSignal(
+    spec: *const Spec,
+    plan: *const Plan,
+    text: []const u8,
+    expected: MbExpectation,
+    diag: *Diagnostic,
+) CompileError!plan_mod.MultibodySignal {
+    const endpoint = try specSource(spec, text, diag);
+    try checkMbSourceType(endpoint, expected, text, diag);
+    const slots = plan.signalSlots(text) orelse {
+        diag.set("multibody source '{s}' is not a signal", .{text});
         return error.InvalidMultibody;
     };
-    const pt = plan.external_ptypes[index];
-    if (pt.width() != expected_width) {
-        diag.set("multibody external '{s}' needs {d} slots, has {d}", .{
-            name, expected_width, pt.width(),
-        });
+    if (slots.width != endpoint.ptype.width()) {
+        diag.set("internal signal width mismatch for '{s}'", .{text});
         return error.InvalidMultibody;
     }
-    return index;
+    return .{ .index = slots.index, .width = slots.width, .node = endpoint.node };
+}
+
+fn resolveMbCommand(
+    spec: *const Spec,
+    plan: *const Plan,
+    joint: spec_mod.MultibodyJointSpec,
+    text: []const u8,
+    diag: *Diagnostic,
+) CompileError!plan_mod.MultibodySignal {
+    const expected = commandExpectation(joint).?;
+    const signal = try resolveMbSignal(spec, plan, text, expected, diag);
+    if (joint.kind == .free and signal.node != null) {
+        diag.set("a free joint command must be an external wrench", .{});
+        return error.InvalidMultibody;
+    }
+    return signal;
+}
+
+fn mbWrenchTransform(
+    spec: *const Spec,
+    endpoint: SpecEndpoint,
+) frame_transform.Apply {
+    const node = endpoint.node orelse return .{ .mode = .mount };
+    const placement = resolvePlacement(spec.components[node].placement).?;
+    return .{
+        .mode = .mount,
+        .pre = placement.orientation,
+        .r = placement.position,
+    };
+}
+
+fn resolveMbWrench(
+    spec: *const Spec,
+    plan: *const Plan,
+    source: spec_mod.MultibodyWrenchSpec,
+    diag: *Diagnostic,
+) CompileError!MbResolvedWrench {
+    if (findMultibodyFrame(spec.multibody.?, source.frame) == null) {
+        diag.set("frame wrench names unknown frame '{s}'", .{source.frame});
+        return error.InvalidMultibody;
+    }
+    const expected = MbExpectation{
+        .dim = .{},
+        .shape = .wrench,
+        .quantity = .wrench,
+        .label = "a wrench",
+    };
+    const endpoint = try specSource(spec, source.from, diag);
+    try checkMbSourceType(endpoint, expected, source.from, diag);
+    if (endpoint.node != null and endpoint.frame != .local) {
+        diag.set("a component wrench source must be in the local frame", .{});
+        return error.InvalidMultibody;
+    }
+    const signal = try resolveMbSignal(spec, plan, source.from, expected, diag);
+    return .{ .signal = signal, .transform = mbWrenchTransform(spec, endpoint) };
 }
 
 fn reportMultibodyProblem(
@@ -560,36 +691,28 @@ fn validateMultibodySources(
     diag: *Diagnostic,
 ) CompileError!void {
     for (spec.multibody.?.joints) |joint| {
-        const counts = mb_topology.dof(joint.kind);
         if (joint.mode == .torque_driven) {
-            const name = joint.command_external orelse {
-                diag.set("torque-driven joint '{s}' needs a command external", .{joint.name});
+            const text = joint.command_from orelse {
+                diag.set("torque-driven joint '{s}' needs a command source", .{joint.name});
                 return error.InvalidMultibody;
             };
-            _ = try externalSource(plan, name, @intCast(counts.u), diag);
+            _ = try resolveMbCommand(spec, plan, joint, text, diag);
         }
         if (joint.mode == .prescribed) {
-            const name = joint.prescribed_acceleration_external orelse {
-                diag.set("prescribed joint '{s}' needs an acceleration external", .{joint.name});
+            const text = joint.prescribed_acceleration_from orelse {
+                diag.set("prescribed joint '{s}' needs an acceleration source", .{joint.name});
                 return error.InvalidMultibody;
             };
-            _ = try externalSource(plan, name, @intCast(counts.u), diag);
+            if (prescribedExpectation(joint) == null) {
+                diag.set("prescribed joint '{s}' kind is not supported", .{joint.name});
+                return error.InvalidMultibody;
+            }
+            const expected = prescribedExpectation(joint).?;
+            _ = try resolveMbSignal(spec, plan, text, expected, diag);
         }
     }
     for (spec.multibody.?.frame_wrenches) |wrench| {
-        if (findMultibodyFrame(spec.multibody.?, wrench.frame) == null) {
-            diag.set("frame wrench names unknown frame '{s}'", .{wrench.frame});
-            return error.InvalidMultibody;
-        }
-        const index = plan.externalIndex(wrench.external) orelse {
-            diag.set("multibody external '{s}' is not declared", .{wrench.external});
-            return error.InvalidMultibody;
-        };
-        const pt = plan.external_ptypes[index];
-        if (pt.shape != .wrench or pt.quantity != .wrench or pt.width() != 6) {
-            diag.set("multibody frame wrench external '{s}' must be a wrench", .{wrench.external});
-            return error.InvalidMultibody;
-        }
+        _ = try resolveMbWrench(spec, plan, wrench, diag);
     }
 }
 
@@ -684,6 +807,10 @@ fn buildMultibody(
         });
         return error.InvalidMultibody;
     }
+    if (!mb_spec.gravity_world.isFinite()) {
+        diag.set("multibody gravity_world must be finite", .{});
+        return error.InvalidMultibody;
+    }
     try validateMultibodyInitialState(mb_spec, diag);
     try validateMultibodySources(spec, plan, diag);
 
@@ -737,52 +864,65 @@ fn buildMultibody(
     }
     const topology = mb_topology.build(input);
 
+    if (mb_spec.frame_wrenches.len + topology.n_bodies - 1 > mb_topology.limits.max_bodies) {
+        diag.set(
+            "multibody explicit and gravity wrenches exceed the {d}-wrench limit",
+            .{mb_topology.limits.max_bodies},
+        );
+        return error.InvalidMultibody;
+    }
+
     const mb_plan = plan.multibody.?;
     mb_plan.* = .{
         .topology = topology,
         .q_offset = state_cursor,
         .u_offset = state_cursor + topology.n_q,
         .frame_wrenches = mb_frame_wrenches,
+        .gravity_world = mb_spec.gravity_world,
     };
     for (topology.joints[0..topology.n_joints]) |joint| {
         const spec_index = findMultibodyJoint(mb_spec, joint.name.slice()).?;
         const source = mb_spec.joints[spec_index];
         if (joint.mode == .torque_driven) {
-            const external = try externalSource(
+            const signal = try resolveMbCommand(
+                spec,
                 plan,
-                source.command_external.?,
-                @intCast(joint.u_count),
+                source,
+                source.command_from.?,
                 diag,
             );
             for (0..joint.u_count) |local| {
                 mb_plan.tau_sources[joint.u_offset + local] = .{
-                    .external = external,
-                    .slot = @intCast(local),
+                    .signal = signal,
+                    .index = @intCast(local),
                     .present = true,
                 };
             }
         }
         if (joint.mode == .prescribed) {
-            const external = try externalSource(
+            const expected = prescribedExpectation(source).?;
+            const signal = try resolveMbSignal(
+                spec,
                 plan,
-                source.prescribed_acceleration_external.?,
-                @intCast(joint.u_count),
+                source.prescribed_acceleration_from.?,
+                expected,
                 diag,
             );
             for (0..joint.u_count) |local| {
                 mb_plan.prescribed_sources[joint.u_offset + local] = .{
-                    .external = external,
-                    .slot = @intCast(local),
+                    .signal = signal,
+                    .index = @intCast(local),
                     .present = true,
                 };
             }
         }
     }
     for (mb_spec.frame_wrenches, 0..) |wrench, i| {
-        const frame_index = findMultibodyFrame(mb_spec, wrench.frame).?;
+        const resolved = try resolveMbWrench(spec, plan, wrench, diag);
         mb_frame_wrenches[i] = .{
-            .frame = frame_index,
-            .external = plan.externalIndex(wrench.external).?,
+            .frame = findMultibodyFrame(mb_spec, wrench.frame).?,
+            .signal = resolved.signal,
+            .transform = resolved.transform,
         };
     }
 
@@ -1327,6 +1467,17 @@ fn findBodyLenient(spec: *const Spec) ?Body {
         };
     }
     return null;
+}
+
+/// Multibody specs carry their own inertias and frame wrenches. A legacy rigid attachment would
+/// add the same force to a second, unrelated body model, so reject the mixture outright.
+fn checkMultibodyAttachments(spec: *const Spec, diag: *Diagnostic) CompileError!void {
+    if (spec.multibody == null) return;
+    for (spec.connections) |c| {
+        if (c.attachment != .rigid) continue;
+        diag.set("rigid attachment '{s}' cannot be used with a multibody spec", .{c.from});
+        return error.InvalidMultibody;
+    }
 }
 
 /// A component may be rigidly attached once. `body.mount` sums, so a second wire would
@@ -2938,7 +3089,7 @@ const mb_joints = [_]MbJoint{
         .axis_child = .{ .z = 1.0 },
         .initial_q = &mb_motor_q,
         .initial_u = &mb_motor_u,
-        .command_external = "tau",
+        .command_from = "tau",
     },
 };
 
@@ -2954,7 +3105,7 @@ const mb_externals = [_]ExternalSpec{
 };
 
 const test_mb_frame_wrenches = [_]MbWrench{
-    .{ .frame = "motor", .external = "w" },
+    .{ .frame = "motor", .from = "w" },
 };
 
 fn multibodySpec() Spec {
@@ -2993,11 +3144,12 @@ test "a multibody spec compiles into plan states and topology" {
     try std.testing.expectEqual(@as(f64, 0.2), plan.initial_state[14]);
 
     try std.testing.expect(mb.tau_sources[6].present);
-    try std.testing.expectEqual(@as(u16, 0), mb.tau_sources[6].external);
+    try std.testing.expectEqual(@as(u16, 0), mb.tau_sources[6].signal.index);
+    try std.testing.expect(mb.tau_sources[6].signal.node == null);
     try std.testing.expect(!mb.tau_sources[0].present);
     try std.testing.expectEqual(@as(usize, 1), mb.frame_wrenches.len);
     try std.testing.expectEqual(@as(u16, 3), mb.frame_wrenches[0].frame);
-    try std.testing.expectEqual(@as(u16, 1), mb.frame_wrenches[0].external);
+    try std.testing.expectEqual(@as(u16, 1), mb.frame_wrenches[0].signal.index);
 }
 
 test "a multibody plan fits exactly in bytesNeeded" {
@@ -3053,7 +3205,7 @@ test "bad multibody initial state is reported" {
 
 test "a frame wrench on an unknown frame is reported" {
     const bad_wrenches = [_]MbWrench{
-        .{ .frame = "missing", .external = "w" },
+        .{ .frame = "missing", .from = "w" },
     };
     var spec = multibodySpec();
     spec.multibody.?.frame_wrenches = &bad_wrenches;
@@ -3064,6 +3216,250 @@ test "a frame wrench on an unknown frame is reported" {
         error.InvalidMultibody,
         compileForTest(&spec, &storage, &diag),
     );
+}
+
+test "multibody gravity config is compiled" {
+    var spec = multibodySpec();
+    spec.multibody.?.gravity_world = .{ .z = base.units.g0 };
+
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    try expectVec(.{ .z = base.units.g0 }, plan.multibody.?.gravity_world);
+}
+
+test "non-finite multibody gravity is rejected" {
+    var spec = multibodySpec();
+    spec.multibody.?.gravity_world = .{ .z = std.math.nan(f64) };
+
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(
+        error.InvalidMultibody,
+        compileForTest(&spec, &storage, &diag),
+    );
+}
+
+test "multibody gravity accelerates a free body" {
+    const frames = [_]MbFrame{
+        .{ .name = "world" },
+        .{
+            .name = "body",
+            .inertia = MbInertia.fromRigidBody(2.0, .{}, .{
+                .{ 1.0, 0.0, 0.0 },
+                .{ 0.0, 1.0, 0.0 },
+                .{ 0.0, 0.0, 1.0 },
+            }),
+        },
+    };
+    const root_q = [_]f64{ 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
+    const root_u = [_]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    const joints = [_]MbJoint{.{
+        .name = "root",
+        .kind = .free,
+        .mode = .free,
+        .parent = "world",
+        .child = "body",
+        .initial_q = &root_q,
+        .initial_u = &root_u,
+    }};
+    const spec = Spec{
+        .components = &.{},
+        .multibody = .{
+            .frames = &frames,
+            .joints = &joints,
+            .gravity_world = .{ .z = base.units.g0 },
+        },
+    };
+
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var ws_storage: [test_mb_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+
+    var x: [13]f64 = undefined;
+    plan.copyInitialState(&x);
+    var dx: [13]f64 = @splat(std.math.nan(f64));
+    try std.testing.expectEqual(base.Validity.valid, plan.rhs(&x, &[_]f64{}, ws, &dx));
+
+    const u_offset = plan.multibody.?.u_offset;
+    try expectValueClose(base.units.g0, dx[u_offset + 2]);
+    try expectValueClose(0.0, dx[u_offset + 0]);
+    try expectValueClose(0.0, dx[u_offset + 1]);
+    for (3..6) |i| try expectValueClose(0.0, dx[u_offset + i]);
+}
+
+test "multibody gravity uses COM-equivalent wrench for offset COM" {
+    const mass = 2.0;
+    const com = base.Vec3{ .x = 0.5 };
+    const frames = [_]MbFrame{
+        .{ .name = "world" },
+        .{
+            .name = "body",
+            .inertia = MbInertia.fromRigidBody(mass, com, .{
+                .{ 1.0, 0.0, 0.0 },
+                .{ 0.0, 1.0, 0.0 },
+                .{ 0.0, 0.0, 1.0 },
+            }),
+        },
+    };
+    const root_q = [_]f64{ 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
+    const root_u = [_]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    const joints = [_]MbJoint{.{
+        .name = "root",
+        .kind = .free,
+        .mode = .free,
+        .parent = "world",
+        .child = "body",
+        .initial_q = &root_q,
+        .initial_u = &root_u,
+    }};
+    const gravity = base.Vec3{ .z = base.units.g0 };
+    const spec = Spec{
+        .components = &.{},
+        .multibody = .{
+            .frames = &frames,
+            .joints = &joints,
+            .gravity_world = gravity,
+        },
+    };
+
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var ws_storage: [test_mb_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+
+    var x: [13]f64 = undefined;
+    plan.copyInitialState(&x);
+    var dx: [13]f64 = @splat(std.math.nan(f64));
+    try std.testing.expectEqual(base.Validity.valid, plan.rhs(&x, &[_]f64{}, ws, &dx));
+
+    const u_offset = plan.multibody.?.u_offset;
+    try expectValueClose(base.units.g0, dx[u_offset + 2]);
+    // Uniform gravity acts at COM. The equivalent body-origin wrench carries com x m*g, but a
+    // free body still has no angular acceleration.
+    const expected_moment = com.cross(gravity.scale(mass));
+    const mb_ws = ws.multibody.?;
+    try std.testing.expectEqual(@as(usize, 1), mb_ws.n_frame_wrenches);
+    const wrench = mb_ws.frame_wrenches[0].wrench;
+    try expectValueClose(expected_moment.x, wrench.moment.x);
+    try expectValueClose(expected_moment.y, wrench.moment.y);
+    try expectValueClose(expected_moment.z, wrench.moment.z);
+    for (3..6) |i| try expectValueClose(0.0, dx[u_offset + i]);
+}
+
+test "multibody gravity rotates with body attitude" {
+    const frames = [_]MbFrame{
+        .{ .name = "world" },
+        .{
+            .name = "body",
+            .inertia = MbInertia.fromRigidBody(2.0, .{}, .{
+                .{ 1.0, 0.0, 0.0 },
+                .{ 0.0, 1.0, 0.0 },
+                .{ 0.0, 0.0, 1.0 },
+            }),
+        },
+    };
+    const yaw_90 = std.math.pi / 2.0;
+    const q = base.Quat.fromEuler(0.0, 0.0, yaw_90);
+    const root_q = [_]f64{ 0.0, 0.0, 0.0, q.w, q.x, q.y, q.z };
+    const root_u = [_]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    const joints = [_]MbJoint{.{
+        .name = "root",
+        .kind = .free,
+        .mode = .free,
+        .parent = "world",
+        .child = "body",
+        .initial_q = &root_q,
+        .initial_u = &root_u,
+    }};
+    const spec = Spec{
+        .components = &.{},
+        .multibody = .{
+            .frames = &frames,
+            .joints = &joints,
+            .gravity_world = .{ .z = base.units.g0 },
+        },
+    };
+
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var ws_storage: [test_mb_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+
+    var x: [13]f64 = undefined;
+    plan.copyInitialState(&x);
+    var dx: [13]f64 = @splat(std.math.nan(f64));
+    try std.testing.expectEqual(base.Validity.valid, plan.rhs(&x, &[_]f64{}, ws, &dx));
+
+    const u_offset = plan.multibody.?.u_offset;
+    // Gravity is world +z; rotating body yaw does not change body z axis.
+    try expectValueClose(base.units.g0, dx[u_offset + 2]);
+    try expectValueClose(0.0, dx[u_offset + 0]);
+    try expectValueClose(0.0, dx[u_offset + 1]);
+}
+
+test "multibody gravity capacity is checked" {
+    var frame_wrenches: [mb_topology.limits.max_bodies]MbWrench = undefined;
+    const body_frame = [_]MbFrame{
+        .{ .name = "world" },
+        .{
+            .name = "b",
+            .inertia = MbInertia.fromRigidBody(1.0, .{}, .{
+                .{ 1.0, 0.0, 0.0 },
+                .{ 0.0, 1.0, 0.0 },
+                .{ 0.0, 0.0, 1.0 },
+            }),
+        },
+    };
+    const q = [_]f64{ 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
+    const u = [_]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    const joint = [_]MbJoint{.{
+        .name = "r",
+        .kind = .free,
+        .mode = .free,
+        .parent = "world",
+        .child = "b",
+        .initial_q = &q,
+        .initial_u = &u,
+    }};
+    // max_bodies explicit wrenches + 1 implicit gravity body = limit+1.
+    var externals: [mb_topology.limits.max_bodies]ExternalSpec = undefined;
+    for (0..externals.len) |i| {
+        externals[i] = .{
+            .name = "w",
+            .dim = base.dim.force,
+            .shape = .wrench,
+            .quantity = .wrench,
+            .frame = .body,
+        };
+        frame_wrenches[i] = .{ .frame = "b", .from = "w" };
+    }
+    // Give each external a unique name.
+    var names: [mb_topology.limits.max_bodies][4]u8 = undefined;
+    for (0..externals.len) |i| {
+        names[i] = .{ 'w', @intCast('0' + (i / 10) % 10), @intCast('0' + i % 10), 0 };
+        externals[i].name = names[i][0..3];
+        frame_wrenches[i].from = names[i][0..3];
+    }
+    const spec = Spec{
+        .components = &.{},
+        .externals = externals[0..],
+        .multibody = .{
+            .frames = &body_frame,
+            .joints = &joint,
+            .frame_wrenches = frame_wrenches[0..],
+            .gravity_world = .{ .z = base.units.g0 },
+        },
+    };
+
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(error.InvalidMultibody, compileForTest(&spec, &storage, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "gravity wrenches exceed") != null);
 }
 
 const mb_reference_tolerance = 1.0e-9;
@@ -3091,32 +3487,33 @@ fn referenceMultibodyRhs(
     for (0..topology.n_u) |i| {
         const source = mb.tau_sources[i];
         if (source.present) {
-            tau[i] = externals[plan.external_offsets[source.external] + source.slot];
+            tau[i] = externals[source.signal.index + source.index];
         }
         const accel_source = mb.prescribed_sources[i];
         if (accel_source.present) {
-            const offset = plan.external_offsets[accel_source.external];
-            prescribed[i] = externals[offset + accel_source.slot];
+            prescribed[i] = externals[accel_source.signal.index + accel_source.index];
         }
     }
 
     var frame_wrenches: [multibody.topology.limits.max_bodies]MbDynamicsFrameWrench = undefined;
     for (mb.frame_wrenches, 0..) |source, i| {
-        const offset: usize = plan.external_offsets[source.external];
+        const offset: usize = source.signal.index;
+        const local: base.Wrench = .{
+            .force = .{
+                .x = externals[offset],
+                .y = externals[offset + 1],
+                .z = externals[offset + 2],
+            },
+            .moment = .{
+                .x = externals[offset + 3],
+                .y = externals[offset + 4],
+                .z = externals[offset + 5],
+            },
+        };
+        const transformed = source.transform.outputs(.{}, .{ .wrench = local }, .{});
         frame_wrenches[i] = .{
             .frame = source.frame,
-            .wrench = .{
-                .force = .{
-                    .x = externals[offset],
-                    .y = externals[offset + 1],
-                    .z = externals[offset + 2],
-                },
-                .moment = .{
-                    .x = externals[offset + 3],
-                    .y = externals[offset + 4],
-                    .z = externals[offset + 5],
-                },
-            },
+            .wrench = multibody.spatial.Wrench6.fromBase(transformed.value.wrench),
         };
     }
 
@@ -3240,7 +3637,7 @@ const mb_prescribed_joints = [_]MbJoint{.{
     .axis_child = .{ .z = 1.0 },
     .initial_q = &mb_prescribed_q,
     .initial_u = &mb_prescribed_u,
-    .prescribed_acceleration_external = "a",
+    .prescribed_acceleration_from = "a",
 }};
 const mb_prescribed_externals = [_]ExternalSpec{.{
     .name = "a",
@@ -3276,5 +3673,202 @@ test "a prescribed multibody acceleration reaches the plan rhs" {
         @as(f64, 3.0),
         ws.multibody.?.reactions[0],
         mb_reference_tolerance,
+    );
+}
+
+const mb_source_frames = [_]MbFrame{
+    .{ .name = "world" },
+    .{
+        .name = "link",
+        .inertia = MbInertia.fromRigidBody(1.0, .{ .y = 1.0 }, .{
+            .{ 1.0, 0.0, 0.0 },
+            .{ 0.0, 1.0, 0.0 },
+            .{ 0.0, 0.0, 1.0 },
+        }),
+    },
+};
+const mb_source_q = [_]f64{ 1.0, 0.0, 0.0, 0.0 };
+const mb_source_u = [_]f64{ 0.0, 0.0, 0.0 };
+const mb_source_joint = MbJoint{
+    .name = "drive",
+    .kind = .spherical,
+    .mode = .torque_driven,
+    .parent = "world",
+    .child = "link",
+    .initial_q = &mb_source_q,
+    .initial_u = &mb_source_u,
+    .command_from = "load.moment",
+};
+const mb_source_externals = [_]ExternalSpec{
+    .{
+        .name = "f",
+        .dim = base.dim.force,
+        .shape = .vec3,
+        .quantity = .force,
+        .frame = .body,
+    },
+    .{
+        .name = "m",
+        .dim = base.dim.moment,
+        .shape = .vec3,
+        .quantity = .moment,
+        .frame = .body,
+    },
+};
+const mb_source_connections = [_]ConnectionSpec{
+    .{ .from = "f", .to = "load.force" },
+    .{ .from = "m", .to = "load.moment" },
+};
+
+fn multibodySourceSpec(
+    components_in: []const ComponentSpec,
+    connections: []const ConnectionSpec,
+    joints: []const MbJoint,
+) Spec {
+    return .{
+        .components = components_in,
+        .externals = &mb_source_externals,
+        .connections = connections,
+        .multibody = .{
+            .frames = &mb_source_frames,
+            .joints = joints,
+            .frame_wrenches = &[_]MbWrench{.{ .frame = "link", .from = "load.wrench" }},
+        },
+    };
+}
+
+fn sourceComponents(placement: spec_mod.Placement) [2]ComponentSpec {
+    return .{
+        .{ .name = "body", .component = body_6dof },
+        .{ .name = "load", .component = load_point, .placement = placement },
+    };
+}
+
+fn expectValueClose(expected: f64, actual: f64) !void {
+    try std.testing.expectApproxEqAbs(expected, actual, mb_reference_tolerance);
+}
+
+test "component outputs feed multibody commands and frame wrenches" {
+    const components_in = sourceComponents(.{});
+    const joints = [_]MbJoint{mb_source_joint};
+    const spec = multibodySourceSpec(&components_in, &mb_source_connections, &joints);
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var ws_storage: [test_mb_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+    const mb = plan.multibody.?;
+    const load_node = plan.nodeIndex("load").?;
+    try std.testing.expectEqual(load_node, mb.tau_sources[0].signal.node.?);
+    try std.testing.expectEqual(load_node, mb.frame_wrenches[0].signal.node.?);
+
+    var x: [20]f64 = undefined;
+    plan.copyInitialState(&x);
+    const externals = [_]f64{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 };
+    var dx: [20]f64 = @splat(std.math.nan(f64));
+    try std.testing.expectEqual(base.Validity.valid, plan.rhs(&x, &externals, ws, &dx));
+
+    const mb_ws = ws.multibody.?;
+    const force_expected = [_]f64{ 1.0, 2.0, 3.0 };
+    const moment_expected = [_]f64{ 4.0, 5.0, 6.0 };
+    const force_actual = [_]f64{
+        mb_ws.frame_wrenches[0].wrench.force.x,
+        mb_ws.frame_wrenches[0].wrench.force.y,
+        mb_ws.frame_wrenches[0].wrench.force.z,
+    };
+    const moment_actual = [_]f64{
+        mb_ws.frame_wrenches[0].wrench.moment.x,
+        mb_ws.frame_wrenches[0].wrench.moment.y,
+        mb_ws.frame_wrenches[0].wrench.moment.z,
+    };
+    for (0..3) |i| {
+        try expectValueClose(moment_expected[i], mb_ws.tau_command[i]);
+        try expectValueClose(force_expected[i], force_actual[i]);
+        try expectValueClose(moment_expected[i], moment_actual[i]);
+    }
+}
+
+test "a component wrench uses its placement in the declared frame" {
+    const yaw = std.math.pi / 2.0;
+    const components_in = sourceComponents(.{
+        .position_m = .{ .x = 0.25 },
+        .attitude_rad = .{ .z = yaw },
+    });
+    const joints = [_]MbJoint{mb_source_joint};
+    const spec = multibodySourceSpec(&components_in, &mb_source_connections, &joints);
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const transform = plan.multibody.?.frame_wrenches[0].transform;
+    try expectVec(.{ .x = 0.25 }, transform.r);
+    const direction = transform.pre.rotate(.{ .x = 1.0 });
+    try expectVec(.{ .x = 0.0, .y = 1.0, .z = 0.0 }, direction);
+}
+
+test "an invalid component output invalidates multibody derivatives" {
+    const components_in = sourceComponents(.{});
+    const joints = [_]MbJoint{mb_source_joint};
+    const spec = multibodySourceSpec(&components_in, &mb_source_connections, &joints);
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var ws_storage: [test_mb_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+
+    var x: [20]f64 = undefined;
+    plan.copyInitialState(&x);
+    const externals = [_]f64{ std.math.nan(f64), 0.0, 0.0, 0.0, 0.0, 0.0 };
+    var dx: [20]f64 = @splat(std.math.nan(f64));
+    const validity = plan.rhs(&x, &externals, ws, &dx);
+    try std.testing.expectEqual(base.Validity.invalid, validity);
+    try std.testing.expect(!ws.multibody.?.state_valid);
+    const u_offset = plan.multibody.?.u_offset;
+    for (dx[u_offset..]) |value| try std.testing.expectEqual(@as(f64, 0.0), value);
+}
+
+test "unknown multibody source paths are reported" {
+    const components_in = sourceComponents(.{});
+    var joint = mb_source_joint;
+    joint.command_from = "missing.output";
+    const joints = [_]MbJoint{joint};
+    const spec = multibodySourceSpec(&components_in, &mb_source_connections, &joints);
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(
+        error.UnknownComponent,
+        compileForTest(&spec, &storage, &diag),
+    );
+}
+
+test "wrong multibody source shapes are reported" {
+    const components_in = sourceComponents(.{});
+    var joint = mb_source_joint;
+    joint.command_from = "load.wrench";
+    const joints = [_]MbJoint{joint};
+    const spec = multibodySourceSpec(&components_in, &mb_source_connections, &joints);
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(
+        error.InvalidMultibody,
+        compileForTest(&spec, &storage, &diag),
+    );
+}
+
+test "a rigid attachment is rejected with a multibody spec" {
+    const components_in = sourceComponents(.{});
+    var connections: [3]ConnectionSpec = undefined;
+    @memcpy(connections[0..2], &mb_source_connections);
+    connections[2] = .{
+        .from = "load.wrench",
+        .to = "body.mount",
+        .attachment = .rigid,
+    };
+    const joints = [_]MbJoint{mb_source_joint};
+    const spec = multibodySourceSpec(&components_in, &connections, &joints);
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(
+        error.InvalidMultibody,
+        compileForTest(&spec, &storage, &diag),
     );
 }

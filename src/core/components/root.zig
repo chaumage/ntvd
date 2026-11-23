@@ -11,6 +11,7 @@ pub const Component = registry.Component;
 pub const air = registry.air;
 pub const airflow = registry.airflow;
 pub const body = registry.body;
+pub const command = registry.command;
 pub const flow_supply = registry.flow_supply;
 pub const frame_transform = registry.frame_transform;
 pub const gain = registry.gain;
@@ -25,6 +26,7 @@ test {
     _ = @import("air.zig");
     _ = @import("airflow.zig");
     _ = @import("body.zig");
+    _ = @import("command.zig");
     _ = @import("flow_supply.zig");
     _ = @import("frame_transform.zig");
     _ = @import("gain.zig");

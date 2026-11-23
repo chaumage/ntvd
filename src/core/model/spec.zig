@@ -99,24 +99,30 @@ pub const MultibodyJointSpec = struct {
     /// Initial generalized speeds in joint order.
     initial_u: []const f64 = &.{},
 
-    /// External supplying the actuator command. Required for torque-driven joints, ignored
-    /// elsewhere. Scalar for revolute/prismatic, 3-vector moment for spherical.
-    command_external: ?[]const u8 = null,
-    /// External supplying prescribed generalized acceleration. Required for prescribed joints.
-    prescribed_acceleration_external: ?[]const u8 = null,
+    /// Signal supplying the actuator command: "external" or "component.output". Required for
+    /// torque-driven joints, ignored elsewhere. Scalar for revolute/prismatic, 3-vector moment
+    /// for spherical, wrench for free.
+    command_from: ?[]const u8 = null,
+    /// Signal supplying prescribed generalized acceleration: "external" or "component.output".
+    /// Required for prescribed joints.
+    prescribed_acceleration_from: ?[]const u8 = null,
 };
 
-/// Maps an external wrench signal to a declared multibody frame. The wrench is expressed in
-/// that frame at its origin, with slots ordered force xyz then moment xyz.
+/// Maps a wrench signal to a declared multibody frame. An external is already expressed in the
+/// frame; a component's local output is transformed by its placement. Slots are force xyz, then
+/// moment xyz.
 pub const MultibodyWrenchSpec = struct {
     frame: []const u8,
-    external: []const u8,
+    from: []const u8,
 };
 
 pub const MultibodySpec = struct {
     frames: []const MultibodyFrameSpec,
     joints: []const MultibodyJointSpec,
     frame_wrenches: []const MultibodyWrenchSpec = &.{},
+    /// Uniform world-frame acceleration applied at each massive composite body's COM.
+    /// Zero disables gravity. World +z down matches `body.six_dof`.
+    gravity_world: base.Vec3 = .{},
 };
 
 pub const Spec = struct {

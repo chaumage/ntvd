@@ -17,6 +17,7 @@ const contract = @import("contract.zig");
 pub const air = @import("air.zig");
 pub const airflow = @import("airflow.zig");
 pub const body = @import("body.zig");
+pub const command = @import("command.zig");
 pub const flow_supply = @import("flow_supply.zig");
 pub const frame_transform = @import("frame_transform.zig");
 pub const gain = @import("gain.zig");
@@ -29,6 +30,7 @@ pub const Component = union(enum) {
     air: air.Model,
     airflow: airflow.Model,
     body: body.Model,
+    command: command.Model,
     flow_supply: flow_supply.Model,
     frame_transform: frame_transform.Model,
     gain: gain.Model,
@@ -39,6 +41,9 @@ pub const Component = union(enum) {
 
     pub fn signature(self: *const Component) *const contract.Signature {
         return switch (self.*) {
+            .command => |*m| switch (m.*) {
+                inline else => |*v| &@TypeOf(v.*).signature,
+            },
             inline else => |*m| &@TypeOf(m.*).signature,
         };
     }

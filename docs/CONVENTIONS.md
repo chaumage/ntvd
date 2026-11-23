@@ -322,12 +322,19 @@ An explicit `Spec.multibody` tree is opt-in. Its compiled topology is stored in 
 `Plan`; its generalized coordinates and speeds are appended to the flat state vector as `q`, then
 `u`, after ordinary component states. Free and spherical joint quaternions are recorded as
 attitude states and normalized after accepted integration steps. Torque commands, prescribed
-accelerations and frame wrenches are read from declared external signals, so force elements can be
-introduced later without changing the solver conventions. `Plan.rhs` evaluates the dense multibody
-solve for the same flat state and externals, writes `q_dot = derivativeQ(q, u)` and `u_dot` into the
-appended state slots, and lets RK4 integrate them with the usual attitude renormalization. Invalid
-kinematic state, invalid external values or a singular solve make the step invalid, zero every
-multibody derivative and keep the returned state finite; the solver never regularizes the mass
+accelerations and frame wrenches are read from external or component-output signal paths. A source
+node is read after normal evaluation; invalid node output, non-finite values or a bad multibody
+state invalidate the multibody step and leave derivatives finite and zero. An external wrench is
+taken as expressed in the declared multibody frame. A component local wrench is transformed by the
+component's `placement` before it enters the tree. World/body component wrench sources are
+rejected for now, and legacy `rigid` attachments are rejected when `Spec.multibody` is present.
+`MultibodySpec.gravity_world` is an optional uniform world-frame acceleration. Zero disables it.
+When non-zero, `Plan.rhs` injects an implicit wrench per massive composite body at runtime:
+`g_body = R_wb^T * gravity_world`, `force = m * g_body`, `moment = com x force`, expressed at the
+body origin. This uses current kinematics, so it stays correct for rotating free bodies. Gravity
+is configuration, not a component output signal. `Plan.rhs` evaluates the dense multibody solve,
+writes `q_dot = derivativeQ(q, u)` and `u_dot` into the appended state slots, and lets RK4
+integrate them with the usual attitude renormalization. Singular solves never regularize the mass
 matrix. ABA remains internal and is not dispatched from `Plan`. Legacy single-body specs have no
 compiled multibody tree and keep their existing behavior.
 

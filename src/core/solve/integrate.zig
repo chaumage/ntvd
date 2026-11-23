@@ -468,7 +468,7 @@ const mb_free = struct {
         .quantity = .wrench,
         .frame = .body,
     }};
-    const wrenches = [_]model.MultibodyWrenchSpec{.{ .frame = "body", .external = "w" }};
+    const wrenches = [_]model.MultibodyWrenchSpec{.{ .frame = "body", .from = "w" }};
 
     const Built = struct { plan: *const Plan, ws: *Workspace };
 
@@ -580,7 +580,7 @@ const mb_milestone = struct {
             .axis_child = .{ .z = 1.0 },
             .initial_q = &tilt_q,
             .initial_u = &tilt_u,
-            .command_external = "tau",
+            .command_from = "tau",
         },
     };
     const externals = [_]model.ExternalSpec{.{
@@ -639,4 +639,211 @@ test "rk4 integrates the tilting-motor milestone through the plan" {
         .z = x[6],
     };
     try std.testing.expectApproxEqAbs(1.0, @sqrt(normSquared(attitude)), 1.0e-9);
+}
+
+test "rk4 integrates free multibody gravity" {
+    const n_states = 13;
+    const frames = [_]model.MultibodyFrameSpec{
+        .{ .name = "world" },
+        .{
+            .name = "body",
+            .inertia = multibody.inertia.SpatialInertia.fromRigidBody(2.0, .{}, .{
+                .{ 1.0, 0.0, 0.0 },
+                .{ 0.0, 1.0, 0.0 },
+                .{ 0.0, 0.0, 1.0 },
+            }),
+        },
+    };
+    const root_q = [_]f64{ 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
+    const root_u = [_]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    const joints = [_]model.MultibodyJointSpec{.{
+        .name = "root",
+        .kind = .free,
+        .mode = .free,
+        .parent = "world",
+        .child = "body",
+        .initial_q = &root_q,
+        .initial_u = &root_u,
+    }};
+    const spec: model.Spec = .{
+        .components = &.{},
+        .multibody = .{
+            .frames = &frames,
+            .joints = &joints,
+            .gravity_world = .{ .z = base.units.g0 },
+        },
+    };
+
+    var plan_storage: [test_plan_bytes]u8 align(storage.alignment) = undefined;
+    var ws_storage: [test_mb_ws_bytes]u8 align(storage.alignment) = undefined;
+    var diag: model.Diagnostic = .{};
+    const plan = try model.compileInto(&plan_storage, &spec, &diag);
+    const ws = Workspace.into(plan, &ws_storage);
+
+    var x: [n_states]f64 = undefined;
+    plan.copyInitialState(&x);
+    const dt = 1.0e-3;
+    const steps = 200;
+    for (0..steps) |_| {
+        try std.testing.expectEqual(Validity.valid, try rk4Step(plan, &x, &.{}, dt, ws));
+    }
+    const t = dt * @as(f64, @floatFromInt(steps));
+    try std.testing.expectApproxEqAbs(0.5 * base.units.g0 * t * t, x[2], 1.0e-5);
+    try std.testing.expectApproxEqAbs(base.units.g0 * t, x[9], 1.0e-4);
+    try std.testing.expectApproxEqAbs(1.0, @sqrt(normSquared(.{
+        .w = x[3],
+        .x = x[4],
+        .y = x[5],
+        .z = x[6],
+    })), 1.0e-9);
+}
+
+const mb_component_milestone = struct {
+    const n_states = 28;
+    const chassis = multibody.inertia.SpatialInertia.fromRigidBody(2.0, .{}, .{
+        .{ 2.0, 0.0, 0.0 },
+        .{ 0.0, 2.0, 0.0 },
+        .{ 0.0, 0.0, 2.0 },
+    });
+    const payload = multibody.inertia.SpatialInertia.fromPointMass(1.0, .{});
+    const motor = multibody.inertia.SpatialInertia.fromPointMass(1.0, .{ .y = 1.0 });
+    const root_q = [_]f64{ 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0 };
+    const root_u = [_]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    const tilt_q = [_]f64{0.0};
+    const tilt_u = [_]f64{0.0};
+
+    const frames = [_]model.MultibodyFrameSpec{
+        .{ .name = "world" },
+        .{ .name = "chassis", .inertia = chassis },
+        .{ .name = "payload", .inertia = payload },
+        .{ .name = "motor", .inertia = motor },
+    };
+    const joints = [_]model.MultibodyJointSpec{
+        .{
+            .name = "root",
+            .kind = .free,
+            .mode = .free,
+            .parent = "world",
+            .child = "chassis",
+            .initial_q = &root_q,
+            .initial_u = &root_u,
+        },
+        .{
+            .name = "weld",
+            .kind = .fixed,
+            .mode = .fixed,
+            .parent = "chassis",
+            .child = "payload",
+            .parent_from_child = .{ .translation = .{ .y = 0.5 } },
+        },
+        .{
+            .name = "tilt",
+            .kind = .revolute,
+            .mode = .torque_driven,
+            .parent = "chassis",
+            .child = "motor",
+            .axis_child = .{ .z = 1.0 },
+            .initial_q = &tilt_q,
+            .initial_u = &tilt_u,
+            .command_from = "cmd.value",
+        },
+    };
+    const components_in = [_]model.ComponentSpec{
+        .{
+            .name = "body",
+            .component = .{ .body = .{ .six_dof = .{
+                .mass_kg = 1.0,
+                .inertia_kg_m2 = .{ .x = 1.0, .y = 1.0, .z = 1.0 },
+                .gravity_m_s2 = 0.0,
+            } } },
+        },
+        .{ .name = "cmd", .component = .{ .command = .{ .moment = .{} } } },
+        .{ .name = "force", .component = .{ .load = .{ .point = .{} } } },
+    };
+    const externals = [_]model.ExternalSpec{
+        .{ .name = "tau", .dim = base.dim.moment },
+        .{
+            .name = "thrust",
+            .dim = base.dim.force,
+            .shape = .vec3,
+            .quantity = .force,
+            .frame = .body,
+        },
+    };
+    const connections = [_]model.ConnectionSpec{
+        .{ .from = "tau", .to = "cmd.value" },
+        .{ .from = "thrust", .to = "force.force" },
+    };
+    const wrenches = [_]model.MultibodyWrenchSpec{.{ .frame = "motor", .from = "force.wrench" }};
+
+    fn spec(gravity_world: base.Vec3) model.Spec {
+        return .{
+            .components = &components_in,
+            .externals = &externals,
+            .connections = &connections,
+            .multibody = .{
+                .frames = &frames,
+                .joints = &joints,
+                .frame_wrenches = &wrenches,
+                .gravity_world = gravity_world,
+            },
+        };
+    }
+};
+
+test "component-driven multibody milestone integrates through Plan" {
+    var plan_storage: [test_plan_bytes]u8 align(storage.alignment) = undefined;
+    var ws_storage: [test_mb_ws_bytes]u8 align(storage.alignment) = undefined;
+    var diag: model.Diagnostic = .{};
+    const plan = try model.compileInto(
+        &plan_storage,
+        &mb_component_milestone.spec(.{}),
+        &diag,
+    );
+    const ws = Workspace.into(plan, &ws_storage);
+
+    var x: [mb_component_milestone.n_states]f64 = undefined;
+    plan.copyInitialState(&x);
+    const ext = [_]f64{ 1.0, 1.0, 0.0, 0.0 };
+    for (0..100) |_| {
+        try std.testing.expectEqual(Validity.valid, try rk4Step(plan, &x, &ext, 1.0e-3, ws));
+    }
+    for (x) |value| try std.testing.expect(std.math.isFinite(value));
+    const mb_offset = plan.multibody.?.q_offset;
+    try std.testing.expect(x[mb_offset + 0] > 0.0); // thrust pushes chassis
+    try std.testing.expect(x[mb_offset + 14] > 0.0); // motor tilts from command
+    try std.testing.expectApproxEqAbs(1.0, @sqrt(normSquared(.{
+        .w = x[mb_offset + 3],
+        .x = x[mb_offset + 4],
+        .y = x[mb_offset + 5],
+        .z = x[mb_offset + 6],
+    })), 1.0e-9);
+}
+
+test "component-driven multibody milestone remains finite with gravity" {
+    var plan_storage: [test_plan_bytes]u8 align(storage.alignment) = undefined;
+    var ws_storage: [test_mb_ws_bytes]u8 align(storage.alignment) = undefined;
+    var diag: model.Diagnostic = .{};
+    const plan = try model.compileInto(
+        &plan_storage,
+        &mb_component_milestone.spec(.{ .z = base.units.g0 }),
+        &diag,
+    );
+    const ws = Workspace.into(plan, &ws_storage);
+
+    var x: [mb_component_milestone.n_states]f64 = undefined;
+    plan.copyInitialState(&x);
+    const ext = [_]f64{ 1.0, 1.0, 0.0, 0.0 };
+    for (0..100) |_| {
+        try std.testing.expectEqual(Validity.valid, try rk4Step(plan, &x, &ext, 1.0e-3, ws));
+    }
+    for (x) |value| try std.testing.expect(std.math.isFinite(value));
+    const mb_offset = plan.multibody.?.q_offset;
+    try std.testing.expect(x[mb_offset + 2] > 0.0); // gravity_world +z
+    try std.testing.expectApproxEqAbs(1.0, @sqrt(normSquared(.{
+        .w = x[mb_offset + 3],
+        .x = x[mb_offset + 4],
+        .y = x[mb_offset + 5],
+        .z = x[mb_offset + 6],
+    })), 1.0e-9);
 }

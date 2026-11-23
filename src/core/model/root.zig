@@ -28,7 +28,8 @@ pub const MultibodyWrenchSpec = spec.MultibodyWrenchSpec;
 
 pub const Plan = plan.Plan;
 pub const MultibodyPlan = plan.MultibodyPlan;
-pub const MultibodyExternalSource = plan.MultibodyExternalSource;
+pub const MultibodySignal = plan.MultibodySignal;
+pub const MultibodyScalarSource = plan.MultibodyScalarSource;
 pub const MultibodyFrameWrench = plan.MultibodyFrameWrench;
 pub const MultibodyWorkspace = plan.MultibodyWorkspace;
 pub const Workspace = plan.Workspace;
