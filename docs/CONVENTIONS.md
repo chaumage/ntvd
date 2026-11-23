@@ -293,6 +293,24 @@ Gravity is not built into the multibody core. It is supplied as an ordinary fram
 body COM. Singular inertia is reported by topology validation and is never regularized in the mass
 matrix or bias.
 
+Forward dynamics solves
+
+```
+M(q) * u_dot + C(q, u) = tau_applied
+```
+
+for the free and torque-driven DOFs. A `free` joint is solved with zero actuator force; a
+`torque_driven` joint uses the caller's command. A `prescribed` joint is not solved: its
+acceleration is supplied by the caller and the solver reports the required joint reaction. The
+command input is ignored on free and prescribed joints. Frame wrenches are projected with
+`J^T w` and included in `tau_applied`, so gravity is an ordinary external wrench.
+
+The dense solve partitions the flat `u` layout into solved and prescribed rows. With sets `S` and
+`P`, it solves `M_SS * udot_S = applied_S - C_S - M_SP * udot_P`, then reports
+`reaction_P = M_PS * udot_S + M_PP * udot_P + C_P - applied_P`. Prescribed dynamics are supplied as
+accelerations; the core does not evaluate motion laws. A singular reduced mass matrix is reported
+to the caller with a pivot-ratio diagnostic and is never regularized.
+
 ## 9. Reserved identifiers
 
 - Generated nodes are named `__x_<n>`. User components and externals may not use the `__x_`
