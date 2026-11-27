@@ -1,7 +1,8 @@
 # Multibody architecture decision
 
-Status: accepted for the `multibody-core` line of work. Phase 0 records the decision only;
-no solver behaviour changes here.
+Status: accepted for the `multibody-core` line of work. The implementation scope is
+**open-tree multibody dynamics only**. Closed kinematic loops, couplers and other non-tree
+constraints are explicitly out of scope.
 
 ## 1. Context
 
@@ -36,20 +37,19 @@ dynamics formulation.
 
 ## 2. Decision
 
-Adopt a **Featherstone-style reduced-coordinate multibody formulation** as the primary core,
-with a constraint layer for loops, couplers and other non-tree relations.
+Adopt a **Featherstone-style reduced-coordinate multibody formulation** as the primary core
+for open trees. The previous design reserved a later constraint layer; that layer is no longer
+planned for this software.
 
-The governing form is:
+The governing form for an open tree is:
 
 ```text
-M(q) * u_dot + C(q, u) = tau + G^T * lambda
-G * u_dot = b
+M(q) * u_dot + C(q, u) = tau
 ```
 
 Here `q` are generalized coordinates, `u` are generalized speeds, `M(q)` is the joint-space
-mass matrix, `C` contains velocity-dependent terms, `tau` contains applied generalized forces,
-`G` is a constraint Jacobian and `lambda` are constraint forces. For an open tree, `G` is empty
-and the solver reduces to `M(q) * u_dot = tau - C(q, u)`.
+mass matrix, `C` contains velocity-dependent terms, and `tau` contains applied generalized
+forces. There is no constraint Jacobian or Lagrange multiplier in the supported scope.
 
 The split of responsibilities is:
 
@@ -60,8 +60,7 @@ The split of responsibilities is:
 | Point mass | spatial inertia with mass and zero rotational inertia about its COM |
 | Joint / mobilizer | allowed relative motion, generalized coordinates and speeds |
 | Force element | applies a wrench or generalized force; owns no inertia |
-| Constraint | extra kinematic equation with a reaction force |
-| Solver | computes accelerations from inertia, joints and applied forces |
+| Solver | computes open-tree accelerations from inertia, joints and applied forces |
 
 The important rule is:
 
@@ -118,15 +117,17 @@ Implementation proceeds in layers, each independently testable:
 6. Open-tree forward dynamics: a dense solve first, then ABA as an optimization.
 7. Plan integration: multibody `q` and `u` alongside ordinary component states.
 8. Force elements: ordinary components contribute wrenches or `tau` through signal paths.
-9. Constraints: loops, couplers and projected coordinate corrections after integration.
+9. Out of scope: loops, couplers, constraint Jacobians, Lagrange multipliers and
+   post-integration closure projection.
 
 Force elements remain ordinary components. Their wrenches are accumulated per frame and
-projected through the joint Jacobians. The multibody solve then computes `u_dot`; generalized
-positions are advanced from `u`, with quaternion normalization where needed. A component local
-wrench is expressed in the component frame and is placed on the multibody frame by the component
-placement. External wrenches and commands are already in the expected frame/slots. Uniform
-gravity is configured on `MultibodySpec.gravity_world` and injected at runtime as an equivalent
-body-origin wrench per massive body using current body attitude and composite mass/COM.
+projected through the joint Jacobians. The open-tree multibody solve then computes `u_dot`;
+generalized positions are advanced from `u`, with quaternion normalization where needed. A
+component local wrench is expressed in the component frame and is placed on the multibody frame
+by the component placement. External wrenches and commands are already in the expected
+frame/slots. Uniform gravity is configured on `MultibodySpec.gravity_world` and injected at
+runtime as an equivalent body-origin wrench per massive body using current body attitude and
+composite mass/COM.
 
 ## 6. First milestone
 
@@ -136,7 +137,7 @@ The first implementation milestone is:
 > carrying a motor mass, with free and torque-driven modes.
 
 That milestone proves spatial inertia, composite bodies, root free-flyer dynamics, joint
-dynamics and reaction wrenches. Closed-loop constraints wait until it is validated.
+dynamics and reaction wrenches. It is the target open-tree capability for this line of work.
 
 Minimum analytic checks:
 
@@ -153,7 +154,8 @@ Minimum analytic checks:
 - No arbitrary inertia regularization.
 - No constrained-coordinate DAE as the default solver for ordinary tree joints.
 - No port-Hamiltonian or bond-graph core in the first implementation.
-- No closed-loop constraint support before open-tree dynamics is solid.
+- No closed kinematic loops, couplers, constraint Jacobians, Lagrange multipliers or
+  post-integration closure projection. Open-tree reduced coordinates are the supported scope.
 
 ## 8. References
 
@@ -169,11 +171,8 @@ copying code; paper and software licenses can differ.
   dynamics.
 - RBDL: <https://github.com/rbdl/rbdl>, zlib. Featherstone algorithms and joint modelling.
 - Simbody paper: <https://pmc.ncbi.nlm.nih.gov/articles/PMC4390141/>; software:
-  <https://github.com/simbody/simbody>, Apache-2.0. Mobilizers, constraints, prescribed motion
-  and coordinate projection.
+  <https://github.com/simbody/simbody>, Apache-2.0. Mobilizers and prescribed motion.
 - Simbody minimal joint formulation: <https://pmc.ncbi.nlm.nih.gov/articles/PMC3002261>.
-  Comparison of mobilizers and constraints.
+  Comparison of mobilizers and constraints (background only; constraints remain out of scope).
 - Featherstone, sparse factorization for branched trees:
   <http://royfeatherstone.org/papers/sparse.pdf>.
-- Hajzman and Polach, constraint stabilization techniques:
-  <https://naos-be.zcu.cz/server/api/core/bitstreams/8966a058-df2f-431b-8a67-5dbde0911a4c/content>.
