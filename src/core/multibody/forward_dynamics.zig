@@ -69,16 +69,22 @@ fn appliedForces(
     tau_command: []const f64,
     wrenches: []const dynamics_mod.FrameWrench,
     out: []f64,
-) void {
+) bool {
     zeroRange(out, topology.n_u);
+    for (wrenches) |item| if (!item.wrench.isFinite()) return false;
     dynamics_mod.projectFrameWrenches(topology, kinematics, wrenches, out);
+    for (out[0..topology.n_u]) |v| if (!std.math.isFinite(v)) return false;
     for (topology.joints[0..topology.n_joints]) |joint| {
         if (joint.mode != .torque_driven) continue;
         for (0..joint.u_count) |local| {
             const dof: usize = joint.u_offset + local;
-            out[dof] += tau_command[dof];
+            const v = tau_command[dof];
+            if (!std.math.isFinite(v)) return false;
+            out[dof] += v;
         }
     }
+    for (out[0..topology.n_u]) |v| if (!std.math.isFinite(v)) return false;
+    return true;
 }
 
 /// Solve for generalized accelerations.
@@ -110,7 +116,9 @@ pub fn forwardDynamics(
     var applied: [limits.max_u]f64 = @splat(0.0);
     dynamics_mod.massMatrix(topology, kinematics, &mass);
     dynamics_mod.bias(topology, kinematics, &bias);
-    appliedForces(topology, kinematics, tau_command, wrenches, &applied);
+    if (!appliedForces(topology, kinematics, tau_command, wrenches, &applied)) {
+        return .{ .singular = true, .pivot_ratio = 0.0 };
+    }
 
     const sets = classifyDofs(topology);
     var pivot_ratio: f64 = 1.0;
@@ -128,6 +136,16 @@ pub fn forwardDynamics(
             }
         }
 
+        for (0..sets.n_solved) |i| {
+            if (!std.math.isFinite(rhs[i])) {
+                return .{ .singular = true, .pivot_ratio = 0.0 };
+            }
+            for (0..sets.n_solved) |j| {
+                if (!std.math.isFinite(reduced[i][j])) {
+                    return .{ .singular = true, .pivot_ratio = 0.0 };
+                }
+            }
+        }
         const solved = linalg.solve(@intCast(sets.n_solved), &reduced, &rhs);
         if (solved.singular) {
             return .{ .singular = true, .pivot_ratio = solved.pivot_ratio };
@@ -206,6 +224,10 @@ fn freeTopology(inertia: SpatialInertia) Topology {
         &.{ .{ .name = "world" }, .{ .name = "body", .inertia = inertia } },
         &.{freeRoot()},
     );
+}
+
+fn freeRootTopology() Topology {
+    return freeTopology(solid(1.0));
 }
 
 fn hingeTopology(mode: DriveMode) Topology {
@@ -524,4 +546,33 @@ test "mixed free, torque-driven and prescribed drive modes agree with inverse dy
     for (0..topology.n_u) |i| {
         if (i != 7) try expectValue(0.0, reactions[i]);
     }
+}
+
+test "non-finite reduced system reports singular without asserting" {
+    const topology = freeRootTopology();
+    const q = state(.{ .z = 1.0 }, .{});
+    const u = vector(&.{});
+    const kinematics = evaluate(&topology, &q, &u);
+    const command = vector(&.{});
+    const prescribed = vector(&.{});
+    const wrenches = [_]FrameWrench{.{ .frame = 1, .wrench = .{
+        .force = .{ .x = std.math.nan(f64), .y = 0.0, .z = 0.0 },
+        .moment = .{ .x = 0.0, .y = 0.0, .z = 0.0 },
+    } }};
+    var u_dot: [limits.max_u]f64 = @splat(1.0);
+    var reactions: [limits.max_u]f64 = @splat(1.0);
+
+    const result = solve(
+        &topology,
+        &kinematics,
+        &command,
+        &prescribed,
+        &wrenches,
+        &u_dot,
+        &reactions,
+    );
+    try std.testing.expect(result.singular);
+    try std.testing.expectEqual(@as(f64, 0.0), result.pivot_ratio);
+    for (u_dot[0..topology.n_u]) |v| try std.testing.expectEqual(@as(f64, 0.0), v);
+    for (reactions[0..topology.n_u]) |v| try std.testing.expectEqual(@as(f64, 0.0), v);
 }
