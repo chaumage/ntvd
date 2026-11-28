@@ -103,12 +103,19 @@ pub const MultibodyFrameWrench = struct {
     transform: MbFrameTransform,
 };
 
+/// Generated frame sensor node: outputs filled from multibody kinematics.
+pub const MultibodyFrameSensor = struct {
+    node: u16,
+    frame: multibody.topology.FrameIndex,
+};
+
 /// Compiled multibody tree, its flat state layout and its signal sources.
 pub const MultibodyPlan = struct {
     topology: multibody.topology.Topology,
     q_offset: u16,
     u_offset: u16,
     frame_wrenches: []MultibodyFrameWrench,
+    frame_sensors: []MultibodyFrameSensor,
     /// Uniform world-frame acceleration applied at each massive composite body's COM.
     gravity_world: base.Vec3 = .{},
     /// Actuator commands indexed by flat `u`. Free DOFs have `present = false`.
@@ -121,6 +128,7 @@ pub const MultibodyPlan = struct {
 /// `Workspace`; evaluation never allocates.
 pub const MultibodyWorkspace = struct {
     kinematics: multibody.kinematics.Kinematics = undefined,
+    kinematics_valid: bool = false,
     tau_command: [multibody.topology.limits.max_u]f64 = @splat(0.0),
     prescribed: [multibody.topology.limits.max_u]f64 = @splat(0.0),
     u_dot: [multibody.topology.limits.max_u]f64 = @splat(0.0),
@@ -172,13 +180,18 @@ pub const Plan = struct {
         assert(ws.validity.len == plan.n_nodes);
         @memcpy(ws.signals[0..plan.n_external_slots], externals);
 
-        var worst: Validity = .valid;
+        var worst: Validity = evaluateMultibodyKinematics(plan, x, ws);
         for (plan.order[0..plan.n_nodes]) |index| {
-            const v = plan.evaluateNode(&plan.nodes[index], ws);
+            const node = &plan.nodes[index];
+            if (node.component == .frame_sensor) {
+                worst = worst.worst(ws.validity[index]);
+                continue;
+            }
+            const v = plan.evaluateNode(node, ws);
             ws.validity[index] = v;
             worst = worst.worst(v);
         }
-        return worst.worst(evaluateMultibody(plan, x, ws));
+        return worst.worst(evaluateMultibodyDynamics(plan, x, ws));
     }
 
     /// Time derivative of multibody states. Requires `evaluate` to have filled `ws` for the
@@ -223,6 +236,37 @@ pub const Plan = struct {
         const n_in: usize = node.n_in;
         var u: [limits.max_slots]f64 = @splat(0.0);
         plan.gather(node, ws, u[0..n_in]);
+
+        if (node.component == .frame_transform) {
+            const apply = node.component.frame_transform.apply;
+            if (apply.dynamic != .none) {
+                const out_slice =
+                    ws.signals[plan.n_external_slots + node.out_offset ..][0..node.n_out];
+                const mb_ws = ws.multibody orelse {
+                    @memset(out_slice, 0.0);
+                    return .invalid;
+                };
+                const frame = apply.frame orelse {
+                    @memset(out_slice, 0.0);
+                    return .invalid;
+                };
+                if (!mb_ws.kinematics_valid) {
+                    @memset(out_slice, 0.0);
+                    return .invalid;
+                }
+                const tf = multibody.kinematics.worldFromFrame(
+                    &plan.multibody.?.topology,
+                    &mb_ws.kinematics,
+                    frame,
+                );
+                const q = base.Quat.fromRotation(tf.rotation);
+                // frame_transform inputs: v(3), q(4), wrench(6)
+                u[3] = q.w;
+                u[4] = q.x;
+                u[5] = q.y;
+                u[6] = q.z;
+            }
+        }
 
         const out = ws.signals[plan.n_external_slots + node.out_offset ..][0..node.n_out];
         if (!allFinite(u[0..n_in])) {
@@ -477,6 +521,7 @@ fn readFrameWrench(
 }
 
 fn invalidateMultibody(mb_ws: *MultibodyWorkspace, n_u: usize) void {
+    mb_ws.kinematics_valid = false;
     mb_ws.state_valid = false;
     @memset(mb_ws.u_dot[0..n_u], 0.0);
     @memset(mb_ws.reactions[0..n_u], 0.0);
@@ -512,7 +557,64 @@ fn appendGravityWrenches(mb: *const MultibodyPlan, mb_ws: *MultibodyWorkspace) b
     return true;
 }
 
-fn evaluateMultibody(plan: *const Plan, x: []const f64, ws: *Workspace) Validity {
+fn writeFrameSensor(plan: *const Plan, ws: *Workspace, sensor: MultibodyFrameSensor) Validity {
+    const mb_ws = ws.multibody.?;
+    const node = &plan.nodes[sensor.node];
+    const out = ws.signals[plan.n_external_slots + node.out_offset ..][0..node.n_out];
+    assert(node.n_out == 13);
+    if (!mb_ws.kinematics_valid) {
+        @memset(out, 0.0);
+        return .invalid;
+    }
+    const topo = &plan.multibody.?.topology;
+    const tf = multibody.kinematics.worldFromFrame(topo, &mb_ws.kinematics, sensor.frame);
+    const vel = multibody.kinematics.frameVelocity(topo, &mb_ws.kinematics, sensor.frame);
+    const q = base.Quat.fromRotation(tf.rotation);
+    out[0] = tf.translation.x;
+    out[1] = tf.translation.y;
+    out[2] = tf.translation.z;
+    out[3] = q.w;
+    out[4] = q.x;
+    out[5] = q.y;
+    out[6] = q.z;
+    out[7] = vel.linear.x;
+    out[8] = vel.linear.y;
+    out[9] = vel.linear.z;
+    out[10] = vel.angular.x;
+    out[11] = vel.angular.y;
+    out[12] = vel.angular.z;
+    return if (allFinite(out)) .valid else blk: {
+        @memset(out, 0.0);
+        break :blk .invalid;
+    };
+}
+
+fn evaluateMultibodyKinematics(plan: *const Plan, x: []const f64, ws: *Workspace) Validity {
+    const mb = plan.multibody orelse return .valid;
+    const mb_ws = ws.multibody.?;
+    const topology = &mb.topology;
+    mb_ws.kinematics_valid = false;
+    mb_ws.state_valid = false;
+    const q = x[mb.q_offset..][0..topology.n_q];
+    const u = x[mb.u_offset..][0..topology.n_u];
+    if (multibody.kinematics.validateState(topology, q, u) != null) {
+        for (mb.frame_sensors) |sensor|
+            ws.validity[sensor.node] = writeFrameSensor(plan, ws, sensor);
+        invalidateMultibody(mb_ws, topology.n_u);
+        return .invalid;
+    }
+    multibody.kinematics.evaluate(topology, q, u, &mb_ws.kinematics);
+    mb_ws.kinematics_valid = true;
+    var worst: Validity = .valid;
+    for (mb.frame_sensors) |sensor| {
+        const v = writeFrameSensor(plan, ws, sensor);
+        ws.validity[sensor.node] = v;
+        worst = worst.worst(v);
+    }
+    return worst;
+}
+
+fn evaluateMultibodyDynamics(plan: *const Plan, x: []const f64, ws: *Workspace) Validity {
     const mb = plan.multibody orelse return .valid;
     const mb_ws = ws.multibody.?;
     const topology = &mb.topology;
@@ -526,14 +628,12 @@ fn evaluateMultibody(plan: *const Plan, x: []const f64, ws: *Workspace) Validity
             return .invalid;
         }
     }
-
-    const q = x[mb.q_offset..][0..topology.n_q];
-    const u = x[mb.u_offset..][0..topology.n_u];
-    if (multibody.kinematics.validateState(topology, q, u) != null) {
+    if (!mb_ws.kinematics_valid) {
         invalidateMultibody(mb_ws, topology.n_u);
         return .invalid;
     }
 
+    _ = x;
     for (0..topology.n_u) |i| {
         if (!readScalarSignal(ws, mb.tau_sources[i], &mb_ws.tau_command[i])) {
             invalidateMultibody(mb_ws, topology.n_u);
@@ -552,7 +652,6 @@ fn evaluateMultibody(plan: *const Plan, x: []const f64, ws: *Workspace) Validity
         }
     }
 
-    multibody.kinematics.evaluate(topology, q, u, &mb_ws.kinematics);
     if (!appendGravityWrenches(mb, mb_ws)) {
         invalidateMultibody(mb_ws, topology.n_u);
         return .invalid;

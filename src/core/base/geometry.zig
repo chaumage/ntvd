@@ -177,6 +177,48 @@ pub const Quat = struct {
         } };
     }
 
+    /// Quaternion from a rotation matrix. Assumes a finite, orthonormal matrix.
+    pub fn fromRotation(r: Rotation) Quat {
+        assert(r.isFinite());
+        const m = r.m;
+        const trace = m[0] + m[4] + m[8];
+        var q: Quat = .{};
+        if (trace > 0.0) {
+            const s = @sqrt(trace + 1.0) * 2.0;
+            q = .{
+                .w = 0.25 * s,
+                .x = (m[7] - m[5]) / s,
+                .y = (m[2] - m[6]) / s,
+                .z = (m[3] - m[1]) / s,
+            };
+        } else if (m[0] > m[4] and m[0] > m[8]) {
+            const s = @sqrt(1.0 + m[0] - m[4] - m[8]) * 2.0;
+            q = .{
+                .w = (m[7] - m[5]) / s,
+                .x = 0.25 * s,
+                .y = (m[1] + m[3]) / s,
+                .z = (m[2] + m[6]) / s,
+            };
+        } else if (m[4] > m[8]) {
+            const s = @sqrt(1.0 + m[4] - m[0] - m[8]) * 2.0;
+            q = .{
+                .w = (m[2] - m[6]) / s,
+                .x = (m[1] + m[3]) / s,
+                .y = 0.25 * s,
+                .z = (m[5] + m[7]) / s,
+            };
+        } else {
+            const s = @sqrt(1.0 + m[8] - m[0] - m[4]) * 2.0;
+            q = .{
+                .w = (m[3] - m[1]) / s,
+                .x = (m[2] + m[6]) / s,
+                .y = (m[5] + m[7]) / s,
+                .z = 0.25 * s,
+            };
+        }
+        return Quat.normalized(q) orelse .identity;
+    }
+
     /// Rotates `v` from local to parent coordinates.
     pub fn rotate(q: Quat, v: Vec3) Vec3 {
         const u: Vec3 = .{ .x = q.x, .y = q.y, .z = q.z };

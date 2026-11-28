@@ -122,10 +122,16 @@ Implementation proceeds in layers, each independently testable:
 
 Force elements remain ordinary components. Their wrenches are accumulated per frame and
 projected through the joint Jacobians. The open-tree multibody solve then computes `u_dot`;
-generalized positions are advanced from `u`, with quaternion normalization where needed. A
-component local wrench is expressed in the component frame and is placed on the multibody frame
-by the component placement. External wrenches and commands are already in the expected
-frame/slots. Uniform gravity is configured on `MultibodySpec.gravity_world` and injected at
+generalized positions are advanced from `u`, with quaternion normalization where needed.
+
+`Spec.Multibody.frame_sensors` expose frame kinematics as normal signal nodes filled from
+precomputed multibody kinematics before authored node evaluation. Supported dynamic world<->local
+vector transforms are generated as frame-transform nodes driven by that kinematics. `flow_supply`
+is a normal component wired from frame-sensor twist and atmosphere signals.
+
+Component local wrenches are applied through `Spec.Multibody.frame_wrenches`; same-frame placement
+transform is supported. Cross-frame wrench transport across different multibody frames remains
+unsupported. Uniform gravity is configured on `MultibodySpec.gravity_world` and injected at
 runtime as an equivalent body-origin wrench per massive body using current body attitude and
 composite mass/COM.
 

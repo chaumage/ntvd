@@ -1,20 +1,24 @@
 //! Frame transform: expresses a vector or a wrench in another frame.
 //!
-//! Instances are created by `compile`, never authored. U2: static transforms only (no
-//! body-attitude dynamic input). Dynamic frame transforms require multibody frame sensors (U3).
+//! Generated/compiled nodes. Supports static transforms and dynamic transforms driven by a
+//! quaternion signal (from a frame sensor).
 
 const std = @import("std");
 const base = @import("base");
 const contract = @import("contract.zig");
 
 pub const Mode = enum { rotate, mount };
+pub const Dynamic = enum { none, direct, conjugate };
 
-/// The transform an instance applies. All fields are resolved at compile time.
+/// The transform an instance applies. Resolved at compile time, except optional dynamic quat.
 pub const Apply = struct {
     mode: Mode,
     pre: base.Quat = .{},
     post: base.Quat = .{},
-    /// Position of the source origin in parent/body coordinates; used by `mount`.
+    dynamic: Dynamic = .none,
+    /// Multibody frame whose world attitude drives `dynamic`; filled by plan before eval.
+    frame: ?u16 = null,
+    /// Position of the source origin in destination coordinates; used by `mount`.
     r: base.Vec3 = .{},
 
     pub fn validate(self: *const Apply) contract.ParamCheck {
@@ -32,7 +36,12 @@ pub const Apply = struct {
     ) contract.Evaluated(Model.Out) {
         _ = ctx;
         contract.assertFiniteFields(u);
-        const q = self.pre.mul(self.post);
+        const mid = switch (self.dynamic) {
+            .none => base.Quat.identity,
+            .direct => base.Quat.normalized(u.q) orelse base.Quat.identity,
+            .conjugate => base.Quat.conjugate(base.Quat.normalized(u.q) orelse base.Quat.identity),
+        };
+        const q = self.pre.mul(mid).mul(self.post);
         return switch (self.mode) {
             .rotate => .{ .value = .{ .v = q.rotate(u.v) } },
             .mount => blk: {
@@ -49,6 +58,7 @@ pub const Model = union(enum) {
 
     pub const In = struct {
         v: base.Vec3 = .{},
+        q: base.Quat = .{},
         wrench: base.Wrench = .{},
     };
     pub const Out = struct {
@@ -59,9 +69,10 @@ pub const Model = union(enum) {
     pub const signature = contract.signature(Model, .{
         .in = .{
             .v = contract.vec3(base.dim.length, .scalar, .local),
+            .q = contract.quat(.world),
             .wrench = contract.wrench(.local),
         },
-        .in_sum = .{ .v = true, .wrench = true },
+        .in_sum = .{ .v = true, .q = true, .wrench = true },
         .out = .{
             .v = contract.vec3(base.dim.length, .scalar, .local),
             .wrench = contract.wrench(.local),

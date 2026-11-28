@@ -1,16 +1,16 @@
-//! Steady-flight trim of a compiled 6-DOF plan.
+//! Steady-flight trim of a compiled multibody plan.
 //!
-//! A trim point is a state and a set of externals whose body velocity and rate derivatives
-//! vanish. This version solves the reduced, symmetric case: wings-level flight along a given
-//! world direction with an axial thruster and one control external (or an unpowered glider).
-//! `alpha` is a *binding* rather than an external: for path angle `gamma` and speed `V` it
-//! writes body velocity `V (cos a, 0, sin a)` and attitude `yaw(chi) pitch(a - gamma)`.
-//! Controls remain externals; for a glider the second unknown is `V` itself. Side-force and
-//! moment derivatives are not solved; they are checked to be zero by symmetry in the tests.
+//! A trim point is a state and a set of externals whose selected multibody generalized
+//! accelerations/derivatives vanish. U4 supports symmetric flight along a world direction:
+//! powered solves alpha plus one control external; glider solves alpha plus speed.
 //!
-//! Every evaluation copies the plan's initial state and the caller's baseline externals,
-//! applies the bindings, calls `plan.rhs` once, and returns only the selected residual slots.
-//! Scratch storage is caller-provided; the analysis allocates nothing.
+//! The flight condition binds a declared free root joint: position in q is left at initial
+//! value, attitude is `yaw(chi) * pitch(alpha-gamma)`, body linear velocity is
+//! `V*(cos alpha, 0, sin alpha)`, body angular velocity is zero. Residuals default to root
+//! free-joint linear `u_dot` x/z slots.
+//!
+//! Every evaluation copies the plan's initial state and baseline externals, applies bindings,
+//! calls `plan.rhs`, and returns selected derivative slots. Scratch is caller-provided.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -24,49 +24,44 @@ const Validity = base.Validity;
 const newton = solve.newton;
 const limits = base.limits;
 
-pub const Error = error{BadProblem};
+pub const Error = error{ BadProblem, NoMultibody };
 
-/// Which model input one unknown drives.
 pub const Binding = struct {
     pub const Kind = enum { external, alpha, speed };
 
     kind: Kind = .external,
-    /// External slot, used by `.external`.
     slot: u16 = 0,
     lower: f64 = -std.math.inf(f64),
     upper: f64 = std.math.inf(f64),
 };
 
-/// Offsets of the body state ports the flight condition writes.
-pub const StateMap = struct {
-    velocity: u16,
-    rate: u16,
-    attitude: u16,
+pub const RootMap = struct {
+    q_offset: u16,
+    u_offset: u16,
 
-    pub fn fromPlan(plan: *const Plan) Error!StateMap {
-        return .{
-            .velocity = plan.stateIndex("body.velocity_body") orelse return error.BadProblem,
-            .rate = plan.stateIndex("body.rate_body") orelse return error.BadProblem,
-            .attitude = plan.stateIndex("body.attitude") orelse return error.BadProblem,
-        };
+    pub fn fromPlan(plan: *const Plan) Error!RootMap {
+        const mb = plan.multibody orelse return error.NoMultibody;
+        for (mb.topology.joints[0..mb.topology.n_joints]) |joint| {
+            if (joint.kind == .free) return .{
+                .q_offset = joint.q_offset,
+                .u_offset = joint.u_offset,
+            };
+        }
+        return error.BadProblem;
     }
 };
 
-/// Powered flight fixes speed and solves alpha plus a control; a glider solves alpha and speed.
 pub const Mode = enum { powered, glider };
 
 pub const Problem = struct {
     plan: *const Plan,
     ws: *Workspace,
-    /// Scratch state, externals and derivatives, all caller-owned.
     state: []f64,
     externals: []f64,
     derivatives: []f64,
-    /// Baseline external values, also caller-owned; copied before each evaluation.
     baseline: []const f64,
-    body: StateMap,
+    root: RootMap,
     speed_ms: f64,
-    /// World flight direction: `chi` is yaw, `gamma` is the path angle (positive down).
     chi: f64 = 0.0,
     gamma: f64 = 0.0,
     mode: Mode = .powered,
@@ -86,14 +81,11 @@ pub const Problem = struct {
         baseline: []const f64,
         speed_ms: f64,
     ) Error!Problem {
-        if (state.len != plan.n_states or derivatives.len != plan.n_states) {
+        if (state.len != plan.n_states or derivatives.len != plan.n_states) return error.BadProblem;
+        if (externals.len != plan.n_external_slots or baseline.len != externals.len)
             return error.BadProblem;
-        }
-        if (externals.len != plan.n_external_slots or baseline.len != externals.len) {
-            return error.BadProblem;
-        }
         if (!(speed_ms > 0.0) or !std.math.isFinite(speed_ms)) return error.BadProblem;
-        @memcpy(state, plan.initial_state);
+        plan.copyInitialState(state);
         @memcpy(externals, baseline);
         return .{
             .plan = plan,
@@ -102,17 +94,15 @@ pub const Problem = struct {
             .externals = externals,
             .derivatives = derivatives,
             .baseline = baseline,
-            .body = try StateMap.fromPlan(plan),
+            .root = try RootMap.fromPlan(plan),
             .speed_ms = speed_ms,
         };
     }
 
-    /// Level flight is the special case `gamma = 0`, `chi = 0`.
     pub fn configureLevelFlight(self: *Problem, control_slot: u16, alpha_limit: f64) void {
         self.configureDirection(.{ .x = 1.0, .y = 0.0, .z = 0.0 }, control_slot, alpha_limit);
     }
 
-    /// Powered flight along a world direction: alpha and one control are the unknowns.
     pub fn configureDirection(
         self: *Problem,
         direction: base.Vec3,
@@ -124,16 +114,10 @@ pub const Problem = struct {
         self.control_index = 1;
         self.n = 2;
         self.bindings[0] = .{ .kind = .alpha, .lower = -alpha_limit, .upper = alpha_limit };
-        self.bindings[1] = .{
-            .kind = .external,
-            .slot = control_slot,
-            .lower = 0.0,
-            .upper = 1.0,
-        };
-        self.selectForceResiduals();
+        self.bindings[1] = .{ .kind = .external, .slot = control_slot, .lower = 0.0, .upper = 1.0 };
+        self.selectDefaultResiduals();
     }
 
-    /// Unpowered flight: alpha and speed are the unknowns.
     pub fn configureGlide(
         self: *Problem,
         direction: base.Vec3,
@@ -147,10 +131,9 @@ pub const Problem = struct {
         self.n = 2;
         self.bindings[0] = .{ .kind = .alpha, .lower = -alpha_limit, .upper = alpha_limit };
         self.bindings[1] = .{ .kind = .speed, .lower = v_min, .upper = v_max };
-        self.selectForceResiduals();
+        self.selectDefaultResiduals();
     }
 
-    /// Sets the world direction from a NED vector. `gamma` is positive when descending.
     pub fn setDirection(self: *Problem, direction: base.Vec3) void {
         const unit = direction.normalized() orelse {
             assert(false);
@@ -160,49 +143,38 @@ pub const Problem = struct {
         self.chi = std.math.atan2(unit.y, unit.x);
     }
 
-    /// Fixes the speed for a powered problem. Gliders bind speed as an unknown instead.
     pub fn setSpeed(self: *Problem, speed_ms: f64) void {
         assert(speed_ms > 0.0 and std.math.isFinite(speed_ms));
         self.speed_ms = speed_ms;
     }
 
-    /// Speed interval for a glider binding.
     pub fn speedBounds(self: *const Problem) struct { lower: f64, upper: f64 } {
         const bound = self.bindings[self.speed_index];
         return .{ .lower = bound.lower, .upper = bound.upper };
     }
 
-    /// Newton residual. Out-of-bound or non-finite unknowns are `invalid`; the plan's own
-    /// validity (including `beyond_envelope`) is carried through.
     pub fn residual(self: *Problem, x: []const f64, r: []f64) Validity {
         assert(x.len == self.n and r.len == self.n);
         for (0..self.n) |i| {
             const bound = self.bindings[i];
-            if (!std.math.isFinite(x[i]) or x[i] < bound.lower or x[i] > bound.upper) {
+            if (!std.math.isFinite(x[i]) or x[i] < bound.lower or x[i] > bound.upper)
                 return .invalid;
-            }
         }
 
-        @memcpy(self.state, self.plan.initial_state);
+        self.plan.copyInitialState(self.state);
         @memcpy(self.externals, self.baseline);
-        // Speed and controls are applied first; alpha closes the flight condition last.
-        for (0..self.n) |i| {
-            switch (self.bindings[i].kind) {
-                .external => self.externals[self.bindings[i].slot] = x[i],
-                .speed => self.speed_ms = x[i],
-                .alpha => {},
-            }
-        }
-        for (0..self.n) |i| {
-            if (self.bindings[i].kind == .alpha) self.applyAlpha(x[i]);
-        }
+        for (0..self.n) |i| switch (self.bindings[i].kind) {
+            .external => self.externals[self.bindings[i].slot] = x[i],
+            .speed => self.speed_ms = x[i],
+            .alpha => {},
+        };
+        for (0..self.n) |i| if (self.bindings[i].kind == .alpha) self.applyAlpha(x[i]);
 
         const validity = self.plan.rhs(self.state, self.externals, self.ws, self.derivatives);
         for (0..self.n) |i| r[i] = self.derivatives[self.residual_slots[i]];
         return validity;
     }
 
-    /// Runs the trim. `x0` has one entry per binding, in binding order.
     pub fn solve(self: *Problem, x0: []const f64, options: newton.Options) Result {
         assert(x0.len == self.n);
         var x: [limits.max_unknowns]f64 = undefined;
@@ -218,36 +190,120 @@ pub const Problem = struct {
         };
     }
 
-    fn selectForceResiduals(self: *Problem) void {
-        self.residual_slots[0] = self.body.velocity;
-        self.residual_slots[1] = self.body.velocity + 2;
+    fn selectDefaultResiduals(self: *Problem) void {
+        const mb = self.plan.multibody.?;
+        const udot = mb.u_offset + self.root.u_offset;
+        self.residual_slots[0] = udot; // linear x
+        self.residual_slots[1] = udot + 2; // linear z
     }
 
     fn applyAlpha(self: *Problem, alpha: f64) void {
-        const v = self.body.velocity;
-        self.state[v] = self.speed_ms * @cos(alpha);
-        self.state[v + 1] = 0.0;
-        self.state[v + 2] = self.speed_ms * @sin(alpha);
-
-        // Body pitch is alpha minus the path angle, so q.rotate(v_body) follows the direction.
-        const q = base.Quat.fromEuler(0.0, alpha - self.gamma, self.chi);
-        const a = self.body.attitude;
-        self.state[a] = q.w;
-        self.state[a + 1] = q.x;
-        self.state[a + 2] = q.y;
-        self.state[a + 3] = q.z;
-        @memset(self.state[self.body.rate..][0..3], 0.0);
+        const mb = self.plan.multibody.?;
+        const q = self.state[mb.q_offset + self.root.q_offset ..][0..7];
+        const u = self.state[mb.u_offset + self.root.u_offset ..][0..6];
+        // Keep root position from initial state; set attitude from flight condition.
+        const att = base.Quat.fromEuler(0.0, alpha - self.gamma, self.chi);
+        q[3] = att.w;
+        q[4] = att.x;
+        q[5] = att.y;
+        q[6] = att.z;
+        // Free joint u is body linear velocity then body angular velocity.
+        u[0] = self.speed_ms * @cos(alpha);
+        u[1] = 0.0;
+        u[2] = self.speed_ms * @sin(alpha);
+        u[3] = 0.0;
+        u[4] = 0.0;
+        u[5] = 0.0;
     }
 };
 
 pub const Result = struct {
     outcome: newton.Outcome,
-    /// Only the first `Problem.n` entries are meaningful.
     unknowns: [limits.max_unknowns]f64,
-    /// Views of the caller's scratch; valid until the next residual evaluation.
     state: []const f64,
     externals: []const f64,
     derivatives: []const f64,
 };
 
-// U4 rewrite: legacy scenario tests removed
+// U4: tests below use multibody scenarios.
+
+const test_plan_bytes = 256 * 1024;
+const test_ws_bytes = 256 * 1024;
+
+const Fixture = struct {
+    plan_storage: [test_plan_bytes]u8 align(model.storage_alignment) = undefined,
+    ws_storage: [test_ws_bytes]u8 align(model.storage_alignment) = undefined,
+    state: [32]f64 = undefined,
+    ext: [4]f64 = undefined,
+    dx: [32]f64 = undefined,
+    baseline: [2]f64 = .{ 0.0, 0.5 },
+    diag: model.Diagnostic = .{},
+
+    fn compile(self: *Fixture, spec: *const model.Spec) !*const Plan {
+        return model.compileInto(&self.plan_storage, spec, &self.diag) catch |err| {
+            std.debug.print("DIAG: {s}\n", .{self.diag.message()});
+            return err;
+        };
+    }
+
+    fn makePowered(self: *Fixture, plan: *const Plan) !Problem {
+        const ws = Workspace.into(plan, &self.ws_storage);
+        var p = try Problem.init(
+            plan,
+            ws,
+            self.state[0..plan.n_states],
+            self.ext[0..plan.n_external_slots],
+            self.dx[0..plan.n_states],
+            self.baseline[0..plan.n_external_slots],
+            model.scenarios.trim_aircraft.speed_ms,
+        );
+        const throttle = plan.signalIndex("throttle").?;
+        p.configureLevelFlight(throttle, model.scenarios.trim_aircraft.alpha_stall_rad);
+        return p;
+    }
+};
+
+test "multibody level-flight trim balances lift and thrust" {
+    var f = Fixture{};
+    const spec = model.scenarios.trim_aircraft.spec();
+    const plan = try f.compile(&spec);
+    var problem = try f.makePowered(plan);
+    const result = problem.solve(&.{ 0.0, 0.5 }, .{ .tolerance = 1e-11 });
+
+    try std.testing.expectEqual(newton.Status.converged, result.outcome.status);
+    try std.testing.expect(result.outcome.validity != .invalid);
+    const alpha = result.unknowns[0];
+    const throttle = result.unknowns[1];
+    try std.testing.expect(@abs(alpha) < model.scenarios.trim_aircraft.alpha_stall_rad);
+
+    const ta = model.scenarios.trim_aircraft;
+    const lift = 2.0 * ta.wingLift(alpha, ta.speed_ms);
+    const drag = 2.0 * ta.wingDrag(alpha, ta.speed_ms);
+    const thrust = ta.thrust(throttle, ta.speed_ms * @cos(alpha));
+    const weight = ta.mass_kg * ta.gravity_m_s2;
+    try std.testing.expectApproxEqRel(weight * @cos(alpha), lift, 1e-8);
+    try std.testing.expectApproxEqRel(drag + weight * @sin(alpha), thrust, 1e-8);
+
+    const mb = plan.multibody.?;
+    const udot = mb.u_offset + problem.root.u_offset;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), result.derivatives[udot], 1e-8);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), result.derivatives[udot + 2], 1e-8);
+}
+
+test "multibody trim is deterministic and total for bad probes" {
+    var f = Fixture{};
+    const spec = model.scenarios.trim_aircraft.spec();
+    const plan = try f.compile(&spec);
+    var problem = try f.makePowered(plan);
+    const opts: newton.Options = .{ .tolerance = 1e-11 };
+    const a = problem.solve(&.{ 0.0, 0.5 }, opts);
+    const b = problem.solve(&.{ 0.0, 0.5 }, opts);
+    try std.testing.expectEqualDeep(a.outcome, b.outcome);
+    try std.testing.expectEqual(a.unknowns[0], b.unknowns[0]);
+
+    const nan = problem.solve(&.{ std.math.nan(f64), 0.5 }, opts);
+    try std.testing.expectEqual(newton.Status.diverged, nan.outcome.status);
+    const inf = problem.solve(&.{ 0.0, std.math.inf(f64) }, opts);
+    try std.testing.expectEqual(newton.Status.diverged, inf.outcome.status);
+    for (problem.state) |v| try std.testing.expect(std.math.isFinite(v));
+}

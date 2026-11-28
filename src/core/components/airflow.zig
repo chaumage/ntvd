@@ -3,9 +3,8 @@
 //! Inputs   velocity [m/s], rate [rad/s], density [kg/m^3], sound speed [m/s]
 //! Output   airflow field: origin velocity, density, sound speed and rate
 //!
-//! U2: no magic body frame. The field is expressed in the frame its signals come from; use
-//! multibody frame sensors (U3) to supply those signals for a moving frame. The model has no
-//! parameters.
+//! The field is expressed in the frame its signals come from. For moving frames, wire frame
+//! sensor outputs into these inputs. The model has no parameters.
 
 const std = @import("std");
 const base = @import("base");

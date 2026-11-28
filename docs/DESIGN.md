@@ -159,12 +159,18 @@ model, never a separate kind. Scalar mirrors are not ports next to a wrench.
 
 Connections are signal-only. Components with frame-bearing ports declare an explicit multibody
 frame; placement is resolved relative to that frame. Static local frame transforms may be
-generated as ordinary `frame_transform` nodes (`__x_<n>`). Dynamic world/body transforms and
-moving-frame airflow supply require U3 frame sensors.
+generated as ordinary `frame_transform` nodes (`__x_<n>`).
+
+`Spec.Multibody.frame_sensors` declare frame-sensor nodes. Their outputs (world position/attitude,
+frame-local linear velocity and angular rate) are filled from precomputed multibody kinematics
+before authored node evaluation, and are wired like normal signals. World<->local vector
+transforms for multibody-local frames are generated as dynamic `frame_transform` nodes driven by
+that kinematics. `flow_supply` is a normal component wired from frame-sensor twist and atmosphere
+signals; it applies placement `omega x r` and outputs a local `Airflow`.
 
 Component wrenches are applied to multibody through `Spec.Multibody.frame_wrenches`, targeting
-an explicit multibody frame. There is no magic body frame, no rigid attachment, and no airflow
-attachment.
+an explicit multibody frame. Cross-frame wrench transport across different multibody frames is
+unsupported. There is no magic body frame, no rigid attachment, and no airflow attachment.
 
 Structural mistakes are therefore caught once, when the model is built, never in a hot loop.
 
@@ -300,11 +306,14 @@ Next, roughly in order:
 
 ## 7. Known limitations
 
-- The 6-DOF body models principal inertia only (no products of inertia). The generic
-  cross-frame velocity transform still refuses a local destination; local flow comes from a
-  generated `flow_supply` node, which applies the rate shift `ω × r` at the consumer's
-  placement. `wing` and `thruster` are wrench-only; new airflow kinds should follow the same
-  interface.
+- The 6-DOF body models principal inertia only (no products of inertia). Multibody frame
+  sensors expose frame-local twist and world pose; dynamic world<->local vector transforms are
+  supported for multibody-local frames. Same-multibody-frame wrench/airflow connections with
+  identical local placement/orientation pass through; different placements/orientations require
+  explicit transform/`flow_supply`. Cross-different-multibody-frame transforms and cross-frame
+  wrench transport remain unsupported. `flow_supply` is a normal component that takes frame-local
+  twist + atmosphere and applies `ω × r` at placement. Trim/envelope analyses operate on
+  multibody root-joint `q/u` bindings and `u_dot` residuals.
 - A `wing` has no intrinsic pitching moment: `wrench.moment` is zero. A measured moment model
   is a future extension. Flow sampling is currently uniform at the field rate; non-uniform
   atmospheric fields are not modelled.

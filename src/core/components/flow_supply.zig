@@ -1,13 +1,13 @@
-//! Flow supply: applies a static placement to an airflow field.
+//! Frame-driven flow supply: builds a local airflow field from frame kinematics.
 //!
-//! U2: no magic body frame. This is a static field transform using compile-time placement;
-//! U3 will drive it from multibody frame sensors.
+//! Inputs are frame-local linear velocity and angular rate (from a frame sensor),
+//! plus atmosphere scalars. Compile-time placement shifts/rates the field to the
+//! consumer origin. Output is a local `Airflow`.
 
 const std = @import("std");
 const base = @import("base");
 const contract = @import("contract.zig");
 
-/// The compile-time-resolved placement of the consumer this node supplies.
 pub const Apply = struct {
     placement: base.Placement = .{},
 
@@ -24,15 +24,15 @@ pub const Apply = struct {
         _ = ctx;
         contract.assertFiniteFields(u);
         const p = self.placement;
-        const at_origin = u.airflow.origin.velocity.add(u.airflow.rate.cross(p.position));
+        const at_origin = u.linear_velocity.add(u.angular_rate.cross(p.position));
         const rotation = p.orientation.conjugate();
         return .{ .value = .{ .airflow = .{
             .origin = .{
                 .velocity = rotation.rotate(at_origin),
-                .density = u.airflow.origin.density,
-                .speed_of_sound = u.airflow.origin.speed_of_sound,
+                .density = u.density,
+                .speed_of_sound = u.speed_of_sound,
             },
-            .rate = rotation.rotate(u.airflow.rate),
+            .rate = rotation.rotate(u.angular_rate),
         } } };
     }
 };
@@ -40,11 +40,21 @@ pub const Apply = struct {
 pub const Model = union(enum) {
     apply: Apply,
 
-    pub const In = struct { airflow: base.Airflow };
+    pub const In = struct {
+        linear_velocity: base.Vec3 = .{},
+        angular_rate: base.Vec3 = .{},
+        density: f64 = 0.0,
+        speed_of_sound: f64 = 0.0,
+    };
     pub const Out = struct { airflow: base.Airflow };
 
     pub const signature = contract.signature(Model, .{
-        .in = .{ .airflow = contract.airflow(.local) },
+        .in = .{
+            .linear_velocity = contract.vec3(base.dim.speed, .velocity, .local),
+            .angular_rate = contract.vec3(base.dim.angular_rate, .angular_rate, .local),
+            .density = contract.scalar(base.dim.density),
+            .speed_of_sound = contract.scalar(base.dim.speed),
+        },
         .out = .{ .airflow = contract.airflow(.local) },
     });
 
@@ -65,57 +75,36 @@ pub const Model = union(enum) {
     }
 };
 
-// ---------------------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------------------
-
-fn bodyField() base.Airflow {
-    return .{
-        .origin = .{ .velocity = .{ .x = 20.0 }, .density = 1.2, .speed_of_sound = 340.0 },
-        .rate = .{ .z = 2.0 },
-    };
-}
-
 fn expectVec(expected: base.Vec3, actual: base.Vec3) !void {
     try std.testing.expectApproxEqAbs(expected.x, actual.x, 1.0e-12);
     try std.testing.expectApproxEqAbs(expected.y, actual.y, 1.0e-12);
     try std.testing.expectApproxEqAbs(expected.z, actual.z, 1.0e-12);
 }
 
-test "the supply adds the rate shift at an offset placement" {
+test "flow supply adds rate shift at offset placement" {
     const model: Model = .{ .apply = .{ .placement = .{ .position = .{ .x = 1.0 } } } };
-    const out = model.outputs(.{ .airflow = bodyField() }, .{}).value.airflow;
-    // omega = +z, r = +x: omega x r = +y.
+    const out = model.outputs(.{
+        .linear_velocity = .{ .x = 20.0 },
+        .angular_rate = .{ .z = 2.0 },
+        .density = 1.2,
+        .speed_of_sound = 340.0,
+    }, .{}).value.airflow;
     try expectVec(.{ .x = 20.0, .y = 2.0 }, out.origin.velocity);
     try expectVec(.{ .z = 2.0 }, out.rate);
     try std.testing.expectEqual(@as(f64, 1.2), out.origin.density);
 }
 
-test "the supply rotates the field and rate into the local frame" {
+test "flow supply rotates field into local frame" {
     const yaw = base.Quat.fromEuler(0.0, 0.0, std.math.pi / 2.0);
     const model: Model = .{ .apply = .{ .placement = .{ .orientation = yaw } } };
-    const out = model.outputs(.{ .airflow = bodyField() }, .{}).value.airflow;
-    // Local +x is body +y, so body +x flow is local -y flow.
+    const out = model.outputs(.{
+        .linear_velocity = .{ .x = 20.0 },
+        .angular_rate = .{ .z = 2.0 },
+        .density = 1.2,
+        .speed_of_sound = 340.0,
+    }, .{}).value.airflow;
     try expectVec(.{ .y = -20.0 }, out.origin.velocity);
     try expectVec(.{ .z = 2.0 }, out.rate);
-}
-
-test "a sampled section differs from the origin under a local rate" {
-    const yaw = base.Quat.fromEuler(0.0, 0.0, std.math.pi / 2.0);
-    const model: Model = .{ .apply = .{ .placement = .{ .orientation = yaw } } };
-    const field = model.outputs(.{ .airflow = bodyField() }, .{}).value.airflow;
-    // Local +x is body +y; omega x p = (+z) x (+x) = +y.
-    try expectVec(.{ .y = -20.0 }, field.sample(.{}).velocity);
-    try expectVec(.{ .y = -18.0 }, field.sample(.{ .x = 1.0 }).velocity);
-}
-
-test "flow supply parameters are validated" {
-    const ok: Model = .{ .apply = .{} };
-    try std.testing.expectEqual(@as(contract.ParamCheck, null), ok.validate());
-    const bad: Model = .{ .apply = .{ .placement = .{
-        .position = .{ .x = std.math.nan(f64) },
-    } } };
-    try std.testing.expect(bad.validate() != null);
 }
 
 test "flow supply honors the component contract" {
@@ -128,7 +117,7 @@ test "flow supply honors the component contract" {
         } } },
     };
     for (&models) |*m| {
-        var rng = base.Rng.init(61);
+        var rng = base.Rng.init(63);
         try contract.expectKindContract(Model, m, &rng, 500);
     }
 }

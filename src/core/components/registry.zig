@@ -18,6 +18,7 @@ pub const air = @import("air.zig");
 pub const airflow = @import("airflow.zig");
 pub const command = @import("command.zig");
 pub const flow_supply = @import("flow_supply.zig");
+pub const frame_sensor = @import("frame_sensor.zig");
 pub const frame_transform = @import("frame_transform.zig");
 pub const gain = @import("gain.zig");
 pub const load = @import("load.zig");
@@ -29,6 +30,7 @@ pub const Component = union(enum) {
     airflow: airflow.Model,
     command: command.Model,
     flow_supply: flow_supply.Model,
+    frame_sensor: frame_sensor.Model,
     frame_transform: frame_transform.Model,
     gain: gain.Model,
     load: load.Model,

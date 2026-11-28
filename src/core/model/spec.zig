@@ -102,10 +102,19 @@ pub const MultibodyWrenchSpec = struct {
     from: []const u8,
 };
 
+/// Exposes kinematics of a declared multibody frame as a normal component node.
+/// Outputs: position_world (vec3), attitude_world (quat, world-from-frame),
+/// linear_velocity (vec3, frame-local), angular_rate (vec3, frame-local).
+pub const MultibodyFrameSensorSpec = struct {
+    name: []const u8,
+    frame: []const u8,
+};
+
 pub const MultibodySpec = struct {
     frames: []const MultibodyFrameSpec,
     joints: []const MultibodyJointSpec,
     frame_wrenches: []const MultibodyWrenchSpec = &.{},
+    frame_sensors: []const MultibodyFrameSensorSpec = &.{},
     /// Uniform world-frame acceleration applied at each massive composite body's COM.
     /// Zero disables gravity. World +z down matches `body.six_dof`.
     gravity_world: base.Vec3 = .{},

@@ -319,6 +319,16 @@ pub fn worldFromFrame(
     return Transform.compose(kinematics.world_from_body[stored.body], stored.body_from_frame);
 }
 
+/// Spatial velocity of a frame, expressed in that frame.
+pub fn frameVelocity(
+    topology: *const Topology,
+    kinematics: *const Kinematics,
+    frame: topology_mod.FrameIndex,
+) Motion6 {
+    const stored = topology.frames[frame];
+    return stored.body_from_frame.inverse().transformMotion(kinematics.body_velocity[stored.body]);
+}
+
 pub fn projectWrench(
     topology: *const Topology,
     kinematics: *const Kinematics,

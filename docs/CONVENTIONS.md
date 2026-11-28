@@ -28,8 +28,8 @@ Kinds define local axes in their module headers:
   positive sideslip gives side force along local `+y`.
 - **Thruster:** `x` along thrust axis, positive forward. Consumes local airflow and produces a
   local wrench.
-- **Airflow field:** packages velocity, rate, density, sound speed. Moving-frame kinematics are
-  supplied by U3 frame sensors; U2 treats it as an explicit signal.
+- **Airflow field:** packages velocity, rate, density, sound speed. For moving frames, kinematics
+  come from `Spec.Multibody.frame_sensors` and are wired explicitly into `flow_supply`.
 
 ## 2. Placements
 
@@ -81,18 +81,23 @@ aerodynamic rows are pinned by tests in `src/core/base/airflow.zig`,
 | positive roll of 90° | body `+y` maps to world `+z` (down) | `Quat: identity and basis rotations` |
 | `toEuler(fromEuler(roll, pitch, yaw))` | `(roll, pitch, yaw)` for `\|pitch\| < 90°` | `Quat: Eulers round-trip` |
 
-## 5. Frame wiring (U2)
+## 5. Frame wiring and sensors (U3)
 
-U2 removes magic body frame, rigid attachments and airflow attachments.
+Connections are signal-only. Cross-frame semantics are explicit.
 
-- Connections are signal-only. Cross-frame semantics are explicit: component local frames are
-  resolved against declared multibody frames via `ComponentSpec.frame`.
-- A component wrench is applied to multibody through `Spec.Multibody.frame_wrenches`, naming a
-  target multibody frame and a wrench signal source. In U2 the source must be in the same
-  resolved frame as the target (static placement transform only); cross-frame frame-sensor
-  transforms are U3.
-- Dynamic world/body vector transforms and generated airflow supply from moving frames require
-  multibody frame sensors (U3). Static local transforms may still be generated where valid.
+- `ComponentSpec.frame` resolves a component's local frame to a declared multibody frame.
+- `Spec.Multibody.frame_sensors` declares normal signal nodes exposing frame kinematics:
+  `position_world`, `attitude_world`, `linear_velocity` (frame-local), `angular_rate` (frame-local).
+  Sensor outputs are filled from precomputed multibody kinematics before authored node evaluation.
+- Static local frame transforms may be generated as `frame_transform` nodes. Dynamic world<->local
+  vector transforms for multibody-local frames are generated as `frame_transform` nodes driven by
+  multibody kinematics.
+- `flow_supply` is a normal component: wire frame-sensor twist + atmosphere scalars in, get local
+  `Airflow` out; it applies `omega x r` at the configured placement.
+- Component wrenches are applied through `Spec.Multibody.frame_wrenches`. Cross-frame wrench
+  transport across different multibody frames is unsupported. Different-multibody-frame vector
+  transforms, velocity/acceleration/quat/wrench/airflow cross-frame transforms remain unsupported
+  unless explicitly modeled.
 
 ## 7. Body dynamics
 

@@ -72,8 +72,9 @@ Example: `hull_resistance` (speed, density -> drag).
    checked against the declared one. Mark inputs that add up (forces) with
    `.in_sum = .{ .force = true }`.
    `outputs` and `derivatives` take an empty `contract.Context` as their last argument.
-   Frame resolution belongs to generated nodes: cross-frame vectors use `frame_transform`,
-   local airflow uses `flow_supply`, and local wrenches use the rigid mount transform.
+   Frame resolution belongs to generated nodes/signals: static or dynamic frame transforms use
+   `frame_transform`, moving-frame airflow is wired through `frame_sensor` outputs into
+   `flow_supply`, and wrenches are applied via `Spec.Multibody.frame_wrenches`.
 2. Register it in `src/core/components/registry.zig` (one import, one union field) and in
    `src/core/components/root.zig`. The compiler then points at every place that must learn about
    it, and `assertKind` checks the contract at compile time.
@@ -100,8 +101,8 @@ and `placement` relative to that frame (`position_m`, intrinsic Z-Y-X `attitude_
 no magic body frame and no rigid/airflow attachment. Component wrenches are applied through
 `Spec.Multibody.frame_wrenches`.
 
-Never write frame math inside a kind. Cross-frame static transforms may be generated; dynamic
-world/body transforms and moving-frame airflow supply require U3 frame sensors.
+Never write frame math inside a kind. Use generated/wired signals instead: `frame_transform` for
+supported frame transforms, `frame_sensor` + `flow_supply` for moving-frame airflow.
 
 ## E. Output vectors, not world coordinates
 
@@ -110,9 +111,8 @@ A kind reports physical quantities in its declared frame, never a global positio
 for wide ports; the shape comes from the field type and is checked against the declaration.
 
 Airflow-interacting kinds keep the same shape: local airflow in -> local wrench out. Components
-do not read placement or frame kinematics from hidden context. Moving-frame kinematics and
-airflow supply come from U3 frame sensors; component wrenches are applied via multibody frame
-wrenches.
+do not read placement or frame kinematics from hidden context. Moving-frame kinematics come from
+frame sensors; wrenches are applied via multibody frame wrenches.
 
 ## Checklist before merging
 

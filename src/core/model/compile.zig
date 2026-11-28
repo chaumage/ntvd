@@ -164,6 +164,10 @@ pub fn compileInto(
         plan_mod.MultibodyFrameWrench,
         if (spec.multibody) |mb_spec| mb_spec.frame_wrenches.len else 0,
     );
+    const mb_frame_sensors = carver.take(
+        plan_mod.MultibodyFrameSensor,
+        if (spec.multibody) |mb_spec| mb_spec.frame_sensors.len else 0,
+    );
     const resolved = carver.take(Resolved, layout.n_links);
     const waiting = carver.take(u16, layout.n_nodes);
     const placed = carver.take(bool, layout.n_nodes);
@@ -187,7 +191,7 @@ pub fn compileInto(
 
     try buildExternals(spec, plan, diag);
     try buildNodes(spec, plan, diag);
-    try buildMultibody(spec, plan, mb_frame_wrenches, diag);
+    try buildMultibody(spec, plan, mb_frame_wrenches, mb_frame_sensors, diag);
     const n = try buildResolved(spec, plan, resolved, diag);
     assert(n == plan.n_links);
     try checkDrivers(plan, resolved[0..n], diag);
@@ -207,10 +211,14 @@ fn measure(spec: *const Spec) Layout {
 
     var n_states: usize = 0;
     var n_mb_frame_wrenches: usize = 0;
+    var n_mb_frame_sensors: usize = 0;
+    var n_mb_sensor_outputs: usize = 0;
     if (spec.multibody) |mb_spec| {
         const mb_counts = multibodyCounts(mb_spec);
         n_states = mb_counts.q + mb_counts.u;
         n_mb_frame_wrenches = mb_spec.frame_wrenches.len;
+        n_mb_frame_sensors = mb_spec.frame_sensors.len;
+        n_mb_sensor_outputs = mb_spec.frame_sensors.len * 13;
     }
     var n_external_slots: usize = 0;
     for (spec.externals) |ext| n_external_slots += @as(usize, externalType(ext).width());
@@ -224,8 +232,8 @@ fn measure(spec: *const Spec) Layout {
         n_links += count.links;
         generated_outputs += count.output_slots;
     }
-    const n_nodes = spec.components.len + n_generated;
-    const n_signals = n_external_slots + n_outputs + generated_outputs;
+    const n_nodes = spec.components.len + n_mb_frame_sensors + n_generated;
+    const n_signals = n_external_slots + n_outputs + n_mb_sensor_outputs + generated_outputs;
 
     var sizer: Sizer = .{};
     sizer.add(Plan, 1);
@@ -237,6 +245,7 @@ fn measure(spec: *const Spec) Layout {
     sizer.add(Link, n_links);
     if (spec.multibody != null) sizer.add(plan_mod.MultibodyPlan, 1);
     sizer.add(plan_mod.MultibodyFrameWrench, n_mb_frame_wrenches);
+    sizer.add(plan_mod.MultibodyFrameSensor, n_mb_frame_sensors);
     sizer.add(Resolved, n_links);
     sizer.add(u16, n_nodes);
     sizer.add(bool, n_nodes);
@@ -428,6 +437,45 @@ fn buildNodes(
         node.inputs = @splat(.{});
         out_cursor += @intCast(sig.outputSlots());
     }
+
+    if (spec.multibody) |mb_spec| {
+        for (mb_spec.frame_sensors, 0..) |fs, si| {
+            const node_index = spec.components.len + si;
+            const name = try makeName(fs.name, "frame sensor", diag);
+            for (spec.components) |cs| {
+                if (std.mem.eql(u8, cs.name, fs.name)) {
+                    diag.set("frame sensor '{s}' conflicts with component name", .{fs.name});
+                    return error.DuplicateName;
+                }
+            }
+            for (mb_spec.frame_sensors[0..si]) |other| {
+                if (std.mem.eql(u8, other.name, fs.name)) {
+                    diag.set("frame sensor '{s}' is declared twice", .{fs.name});
+                    return error.DuplicateName;
+                }
+            }
+            _ = findMultibodyFrame(mb_spec, fs.frame) orelse {
+                diag.set("frame sensor '{s}' references unknown frame '{s}'", .{
+                    fs.name, fs.frame,
+                });
+                return error.UnknownMultibodyFrame;
+            };
+            const node = &plan.nodes[node_index];
+            const component: spec_mod.Component = .{ .frame_sensor = .{ .frame = .{} } };
+            const sig = component.signature();
+            node.* = .{
+                .name = name,
+                .component = component,
+                .placement = .{},
+                .parent_frame = null,
+                .n_in = @intCast(sig.inputSlots()),
+                .n_out = @intCast(sig.outputSlots()),
+                .out_offset = out_cursor,
+                .inputs = @splat(.{}),
+            };
+            out_cursor += @intCast(sig.outputSlots());
+        }
+    }
 }
 
 fn findMultibodyFrame(mb_spec: spec_mod.MultibodySpec, name: []const u8) ?u16 {
@@ -560,6 +608,7 @@ fn mbWrenchTransform(
     endpoint: SpecEndpoint,
 ) frame_transform.Apply {
     const node = endpoint.node orelse return .{ .mode = .mount };
+    if (node >= spec.components.len) return .{ .mode = .mount };
     const placement = resolvePlacement(spec.components[node].placement).?;
     return .{
         .mode = .mount,
@@ -604,7 +653,8 @@ fn resolveMbWrench(
         };
         if (parent_idx != target) {
             diag.set(
-                "component wrench '{s}' in '{s}' targets '{s}'; U3 required",
+                "component wrench '{s}' in frame '{s}' cannot target different " ++
+                    "multibody frame '{s}'; cross-frame wrench transport is unsupported",
                 .{ source.from, parent, source.frame },
             );
             return error.InvalidMultibody;
@@ -719,10 +769,12 @@ fn buildMultibody(
     spec: *const Spec,
     plan: *Plan,
     mb_frame_wrenches: []plan_mod.MultibodyFrameWrench,
+    mb_frame_sensors: []plan_mod.MultibodyFrameSensor,
     diag: *Diagnostic,
 ) CompileError!void {
     const mb_spec = spec.multibody orelse {
         assert(mb_frame_wrenches.len == 0);
+        assert(mb_frame_sensors.len == 0);
         return;
     };
     if (mb_spec.frames.len == 0 or mb_spec.frames.len > mb_topology.limits.max_frames) {
@@ -861,8 +913,15 @@ fn buildMultibody(
         .q_offset = 0,
         .u_offset = @intCast(topology.n_q),
         .frame_wrenches = mb_frame_wrenches,
+        .frame_sensors = mb_frame_sensors,
         .gravity_world = mb_spec.gravity_world,
     };
+    for (mb_spec.frame_sensors, 0..) |fs, i| {
+        mb_frame_sensors[i] = .{
+            .node = @intCast(spec.components.len + i),
+            .frame = findMultibodyFrame(mb_spec, fs.frame).?,
+        };
+    }
     for (topology.joints[0..topology.n_joints]) |joint| {
         const spec_index = findMultibodyJoint(mb_spec, joint.name.slice()).?;
         const source = mb_spec.joints[spec_index];
@@ -1011,36 +1070,187 @@ fn frameTransform(
             diag.set("a scalar signal has no frame and cannot cross a frame boundary", .{});
             return error.FrameMismatch;
         },
-        .quat, .wrench, .airflow => {
-            diag.set("cross-frame {s} connections are not supported in stateless signal wiring", .{
-                @tagName(from.ptype.shape),
-            });
+        .quat => {
+            diag.set(
+                "cross-frame quat connections are not supported in stateless signal wiring",
+                .{},
+            );
             return error.FrameMismatch;
         },
-        .vec3 => {},
+        .wrench, .airflow, .vec3 => {},
     }
-    if (from.ptype.quantity == .position or from.ptype.quantity == .acceleration) {
+    if (from.ptype.shape == .vec3 and
+        (from.ptype.quantity == .position or from.ptype.quantity == .acceleration))
+    {
         diag.set("{s} transforms are not implemented yet", .{@tagName(from.ptype.quantity)});
         return error.FrameMismatch;
     }
+    const mb_spec = spec.multibody orelse {
+        if (from.ptype.quantity == .velocity and
+            (localNode(from.frame) != null or localNode(to.frame) != null))
+        {
+            diag.set("velocity transforms involving a local frame need rate_shift", .{});
+            return error.FrameMismatch;
+        }
+        if (isWorld(from.frame) or isWorld(to.frame)) {
+            diag.set("world frame transforms require a multibody frame sensor in the spec", .{});
+            return error.FrameMismatch;
+        }
+        var pre = base.Quat.identity;
+        var post = base.Quat.identity;
+        if (localNode(to.frame)) |n| pre = base.Quat.conjugate(try orientationOf(spec, n, diag));
+        if (localNode(from.frame)) |n| post = try orientationOf(spec, n, diag);
+        return .{ .apply = .{ .mode = .rotate, .pre = pre, .post = post } };
+    };
+
+    const from_mb = try localMbFrame(spec, mb_spec, from.frame, diag);
+    const to_mb = try localMbFrame(spec, mb_spec, to.frame, diag);
+
+    // Same multibody frame.
+    if (from_mb != null and to_mb != null and from_mb.? == to_mb.?) {
+        var pre = base.Quat.identity;
+        var post = base.Quat.identity;
+        const to_node = localNode(to.frame);
+        const from_node = localNode(from.frame);
+        if (to_node) |n| pre = base.Quat.conjugate(try orientationOf(spec, n, diag));
+        if (from_node) |n| post = try orientationOf(spec, n, diag);
+        const qi = base.Quat.identity;
+        const same_orientation =
+            pre.w == qi.w and pre.x == qi.x and pre.y == qi.y and pre.z == qi.z and
+            post.w == qi.w and post.x == qi.x and post.y == qi.y and post.z == qi.z;
+
+        if (from.ptype.quantity == .velocity and !same_orientation) {
+            diag.set(
+                "velocity transforms involving different local placements need rate_shift",
+                .{},
+            );
+            return error.FrameMismatch;
+        }
+
+        return switch (from.ptype.shape) {
+            .vec3 => if (same_orientation)
+                null
+            else
+                .{ .apply = .{ .mode = .rotate, .pre = pre, .post = post } },
+            .wrench => blk: {
+                const tn = to_node orelse {
+                    if (same_orientation) break :blk null;
+                    diag.set("cross-frame wrench to non-local frame is unsupported", .{});
+                    return error.FrameMismatch;
+                };
+                const fnn = from_node orelse {
+                    if (same_orientation) break :blk null;
+                    diag.set("cross-frame wrench from non-local frame is unsupported", .{});
+                    return error.FrameMismatch;
+                };
+                const to_p = try placementOf(spec, tn, diag);
+                const from_p = try placementOf(spec, fnn, diag);
+                const q_to_from = to_p.orientation.conjugate().mul(from_p.orientation);
+                const r = to_p.orientation.conjugate().rotate(from_p.position.sub(to_p.position));
+                const r_zero = r.x == 0 and r.y == 0 and r.z == 0;
+                if (same_orientation and r_zero) break :blk null;
+                break :blk .{ .apply = .{ .mode = .mount, .pre = q_to_from, .r = r } };
+            },
+            .airflow => {
+                const tn = to_node orelse {
+                    if (same_orientation) return null;
+                    diag.set("cross-frame airflow to non-local frame is unsupported", .{});
+                    return error.FrameMismatch;
+                };
+                const fnn = from_node orelse {
+                    if (same_orientation) return null;
+                    diag.set("cross-frame airflow from non-local frame is unsupported", .{});
+                    return error.FrameMismatch;
+                };
+                const to_p = try placementOf(spec, tn, diag);
+                const from_p = try placementOf(spec, fnn, diag);
+                const same_pos = to_p.position.x == from_p.position.x and
+                    to_p.position.y == from_p.position.y and
+                    to_p.position.z == from_p.position.z;
+                if (same_orientation and same_pos) return null;
+                diag.set(
+                    "cross-frame airflow with different local placements/orientations " ++
+                        "is unsupported; use flow_supply",
+                    .{},
+                );
+                return error.FrameMismatch;
+            },
+            else => unreachable,
+        };
+    }
+
     if (from.ptype.quantity == .velocity and
         (localNode(from.frame) != null or localNode(to.frame) != null))
     {
         diag.set("velocity transforms involving a local frame need rate_shift", .{});
         return error.FrameMismatch;
     }
-    // U2: no magic body. Cross-frame world<->local and multibody-frame-relative kinematic
-    // transforms require frame sensors (U3). Only static local<->local transforms are allowed.
-    if (isWorld(from.frame) or isWorld(to.frame)) {
-        diag.set("world frame transforms require multibody frame sensors (U3)", .{});
+
+    // World <-> local on a multibody frame: dynamic quaternion from kinematics.
+    if (from.ptype.shape == .vec3 and isWorld(from.frame) and to_mb != null) {
+        const to_node = localNode(to.frame).?;
+        const pre_q = if (to_node < spec.components.len)
+            base.Quat.conjugate(try orientationOf(spec, to_node, diag))
+        else
+            base.Quat.identity;
+        return .{ .apply = .{
+            .mode = .rotate,
+            .pre = pre_q,
+            .post = .{},
+            .dynamic = .conjugate,
+            .frame = to_mb.?,
+        } };
+    }
+    if (from.ptype.shape == .vec3 and from_mb != null and isWorld(to.frame)) {
+        const from_node = localNode(from.frame).?;
+        const post_q = if (from_node < spec.components.len)
+            try orientationOf(spec, from_node, diag)
+        else
+            base.Quat.identity;
+        return .{ .apply = .{
+            .mode = .rotate,
+            .pre = .{},
+            .post = post_q,
+            .dynamic = .direct,
+            .frame = from_mb.?,
+        } };
+    }
+
+    if (from.ptype.shape != .vec3) {
+        diag.set("cross-frame {s} connections are not supported in stateless signal wiring", .{
+            @tagName(from.ptype.shape),
+        });
         return error.FrameMismatch;
     }
 
-    var pre = base.Quat.identity;
-    var post = base.Quat.identity;
-    if (localNode(to.frame)) |n| pre = base.Quat.conjugate(try orientationOf(spec, n, diag));
-    if (localNode(from.frame)) |n| post = try orientationOf(spec, n, diag);
-    return .{ .apply = .{ .mode = .rotate, .pre = pre, .post = post } };
+    diag.set(
+        "cross-frame transforms across different multibody frames are unsupported",
+        .{},
+    );
+    return error.FrameMismatch;
+}
+
+fn localMbFrame(
+    spec: *const Spec,
+    mb_spec: spec_mod.MultibodySpec,
+    frame: FrameRef,
+    diag: *Diagnostic,
+) CompileError!?u16 {
+    const node = localNode(frame) orelse return null;
+    if (node < spec.components.len) {
+        const name = spec.components[node].frame orelse return null;
+        return findMultibodyFrame(mb_spec, name) orelse {
+            diag.set("component '{s}' references unknown multibody frame '{s}'", .{
+                spec.components[node].name, name,
+            });
+            return error.UnknownMultibodyFrame;
+        };
+    }
+    const si = node - spec.components.len;
+    if (si < mb_spec.frame_sensors.len) {
+        return findMultibodyFrame(mb_spec, mb_spec.frame_sensors[si].frame);
+    }
+    return null;
 }
 
 fn sameFrame(a: FrameRef, b: FrameRef) bool {
@@ -1077,6 +1287,7 @@ fn resolvePlacement(p: spec_mod.Placement) ?base.Placement {
 }
 
 fn placementOf(spec: *const Spec, node: u16, diag: *Diagnostic) CompileError!base.Placement {
+    if (node >= spec.components.len) return .{};
     return resolvePlacement(spec.components[node].placement) orelse {
         diag.set("component '{s}' has a non-finite placement", .{
             spec.components[node].name,
@@ -1127,7 +1338,7 @@ fn specSource(spec: *const Spec, text: []const u8, diag: *Diagnostic) CompileErr
         diag.set("unknown component '{s}' in '{s}'", .{ p.head, text });
         return error.UnknownComponent;
     };
-    const sig = spec.components[ni].component.signature();
+    const sig = nodeSignature(spec, ni);
     const oi = sig.outputIndex(port) orelse {
         diag.set("component '{s}' has no output '{s}'", .{ p.head, port });
         return error.UnknownPort;
@@ -1154,7 +1365,7 @@ fn specTarget(spec: *const Spec, text: []const u8, diag: *Diagnostic) CompileErr
         diag.set("unknown component '{s}' in '{s}'", .{ p.head, text });
         return error.UnknownComponent;
     };
-    const sig = spec.components[ni].component.signature();
+    const sig = nodeSignature(spec, ni);
     const ii = sig.inputIndex(port) orelse {
         diag.set("component '{s}' has no input '{s}'", .{ p.head, port });
         return error.UnknownPort;
@@ -1172,7 +1383,17 @@ fn specNodeIndex(spec: *const Spec, name: []const u8) ?u16 {
     for (spec.components, 0..) |cs, i| {
         if (std.mem.eql(u8, cs.name, name)) return @intCast(i);
     }
+    if (spec.multibody) |mb| {
+        for (mb.frame_sensors, 0..) |fs, i| {
+            if (std.mem.eql(u8, fs.name, name)) return @intCast(spec.components.len + i);
+        }
+    }
     return null;
+}
+
+fn nodeSignature(spec: *const Spec, ni: u16) contract.Signature {
+    if (ni < spec.components.len) return spec.components[ni].component.signature().*;
+    return components.frame_sensor.Model.signature;
 }
 
 fn specExternalIndex(spec: *const Spec, name: []const u8) ?u16 {
@@ -1200,10 +1421,11 @@ fn buildResolved(
     resolved: []Resolved,
     diag: *Diagnostic,
 ) CompileError!u32 {
+    const n_authored = authoredNodeCount(spec);
     var st: BuildState = .{
         .resolved = resolved,
-        .node_cursor = @intCast(spec.components.len),
-        .out_cursor = authoredOutputSlots(plan, spec.components.len),
+        .node_cursor = @intCast(n_authored),
+        .out_cursor = authoredOutputSlots(plan, n_authored),
     };
     for (spec.connections) |c| {
         const cl = try classifyOne(spec, c, diag);
@@ -1235,6 +1457,11 @@ fn authoredOutputSlots(plan: *const Plan, n_authored: usize) u16 {
     var n: u16 = 0;
     for (plan.nodes[0..n_authored]) |node| n = node.out_offset + node.n_out;
     return n;
+}
+
+fn authoredNodeCount(spec: *const Spec) usize {
+    const sensors = if (spec.multibody) |mb| mb.frame_sensors.len else 0;
+    return spec.components.len + sensors;
 }
 
 fn appendTransform(
@@ -1611,4 +1838,212 @@ test "the generated-node prefix is reserved" {
     try expectFails(.{
         .components = &.{.{ .name = "__x_0", .component = gain2 }},
     }, error.InvalidName);
+}
+
+test "frame sensor exposes multibody frame kinematics as signals" {
+    const mb_spec: spec_mod.MultibodySpec = .{
+        .frames = &.{
+            .{ .name = "world" },
+            .{
+                .name = "body",
+                .inertia = .{
+                    .mass_kg = 1.0,
+                    .inertia_at_com = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
+                    .com = .{},
+                },
+            },
+        },
+        .joints = &.{
+            .{
+                .name = "root",
+                .kind = .free,
+                .mode = .free,
+                .parent = "world",
+                .child = "body",
+                .initial_q = &.{ 0, 0, 0, 1, 0, 0, 0 },
+                .initial_u = &.{ 0, 0, 0, 0, 0, 0 },
+            },
+        },
+        .frame_sensors = &.{
+            .{ .name = "fs", .frame = "body" },
+        },
+    };
+    const spec: Spec = .{ .components = &.{}, .multibody = mb_spec };
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    const slots = plan.signalSlots("fs.position_world").?;
+    try std.testing.expectEqual(@as(u16, 3), slots.width);
+    var ws_storage: [test_mb_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+    var x = [_]f64{ 1.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    const v = plan.evaluate(&x, &.{}, ws);
+    try std.testing.expectEqual(base.Validity.valid, v);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), ws.signals[slots.index + 0], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), ws.signals[slots.index + 1], 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), ws.signals[slots.index + 2], 1e-12);
+}
+
+test "world to multibody local vector transform uses frame sensor kinematics" {
+    const mb_spec: spec_mod.MultibodySpec = .{
+        .frames = &.{
+            .{ .name = "world" },
+            .{
+                .name = "body",
+                .inertia = .{
+                    .mass_kg = 1.0,
+                    .inertia_at_com = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
+                    .com = .{},
+                },
+            },
+        },
+        .joints = &.{
+            .{
+                .name = "root",
+                .kind = .free,
+                .mode = .free,
+                .parent = "world",
+                .child = "body",
+                .initial_q = &.{ 0, 0, 0, 1, 0, 0, 0 },
+                .initial_u = &.{ 0, 0, 0, 0, 0, 0 },
+            },
+        },
+        .frame_sensors = &.{
+            .{ .name = "fs", .frame = "body" },
+        },
+    };
+    const spec: Spec = .{
+        .components = &.{
+            .{ .name = "g", .component = .{ .load = .{ .point = .{} } }, .frame = "body" },
+        },
+        .externals = &.{
+            .{
+                .name = "v_w",
+                .shape = .vec3,
+                .dim = base.dim.force,
+                .quantity = .force,
+                .frame = .world,
+            },
+        },
+        .connections = &.{
+            .{ .from = "v_w", .to = "g.force" },
+        },
+        .multibody = mb_spec,
+    };
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    var ws_storage: [test_mb_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+    // yaw 90deg: R_world_from_body maps body x->world y; world (1,0,0) in body is (0,-1,0)
+    const q = base.Quat.fromEuler(0, 0, std.math.pi / 2.0);
+    var x = [_]f64{ 0, 0, 0, q.w, q.x, q.y, q.z, 0, 0, 0, 0, 0, 0 };
+    const ext = [_]f64{ 1.0, 0.0, 0.0 };
+    const v = plan.evaluate(&x, &ext, ws);
+    try std.testing.expectEqual(base.Validity.valid, v);
+    const out = plan.signalSlots("g.force").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), ws.signals[out.index + 0], 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, -1.0), ws.signals[out.index + 1], 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), ws.signals[out.index + 2], 1e-9);
+}
+
+test "flow supply wired from frame sensor produces moving-frame local airflow" {
+    const mb_spec: spec_mod.MultibodySpec = .{
+        .frames = &.{
+            .{ .name = "world" },
+            .{
+                .name = "body",
+                .inertia = .{
+                    .mass_kg = 1.0,
+                    .inertia_at_com = .{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } },
+                    .com = .{},
+                },
+            },
+        },
+        .joints = &.{
+            .{
+                .name = "root",
+                .kind = .free,
+                .mode = .free,
+                .parent = "world",
+                .child = "body",
+                .initial_q = &.{ 0, 0, 0, 1, 0, 0, 0 },
+                .initial_u = &.{ 0, 0, 0, 0, 0, 0 },
+            },
+        },
+        .frame_sensors = &.{.{ .name = "fs", .frame = "body" }},
+    };
+    const spec: Spec = .{
+        .components = &.{
+            .{
+                .name = "fsup",
+                .component = .{ .flow_supply = .{ .apply = .{
+                    .placement = .{ .position = .{ .x = 1.0 } },
+                } } },
+                .frame = "body",
+            },
+        },
+        .externals = &.{
+            .{ .name = "rho", .dim = base.dim.density },
+            .{ .name = "a", .dim = base.dim.speed },
+        },
+        .connections = &.{
+            .{ .from = "fs.linear_velocity", .to = "fsup.linear_velocity" },
+            .{ .from = "fs.angular_rate", .to = "fsup.angular_rate" },
+            .{ .from = "rho", .to = "fsup.density" },
+            .{ .from = "a", .to = "fsup.speed_of_sound" },
+        },
+        .multibody = mb_spec,
+    };
+    var storage: [test_plan_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    var diag: Diagnostic = .{};
+    const plan = try compileForTest(&spec, &storage, &diag);
+    var ws_storage: [test_mb_ws_bytes]u8 align(plan_mod.storage_alignment) = undefined;
+    const ws = plan_mod.Workspace.into(plan, &ws_storage);
+    // body moving +x at 20 m/s, yaw rate 2 rad/s about z; offset x=1 => omega x r = +y
+    var x = [_]f64{ 0, 0, 0, 1, 0, 0, 0, 20, 0, 0, 0, 0, 2 };
+    const ext = [_]f64{ 1.2, 340.0 };
+    const v = plan.evaluate(&x, &ext, ws);
+    try std.testing.expectEqual(base.Validity.valid, v);
+    const out = plan.signalSlots("fsup.airflow").?;
+    // Airflow layout: origin.velocity(3), origin.density, origin.speed_of_sound, rate(3)
+    try std.testing.expectApproxEqAbs(@as(f64, 20.0), ws.signals[out.index + 0], 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), ws.signals[out.index + 1], 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.2), ws.signals[out.index + 3], 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), ws.signals[out.index + 7], 1e-9);
+}
+
+test "frame sensor duplicate/conflict and unknown frame are rejected" {
+    const mb_spec: spec_mod.MultibodySpec = .{
+        .frames = &.{ .{ .name = "world" }, .{ .name = "body" } },
+        .joints = &.{.{
+            .name = "root",
+            .kind = .free,
+            .mode = .free,
+            .parent = "world",
+            .child = "body",
+            .initial_q = &.{ 0, 0, 0, 1, 0, 0, 0 },
+            .initial_u = &.{ 0, 0, 0, 0, 0, 0 },
+        }},
+        .frame_sensors = &.{
+            .{ .name = "fs", .frame = "body" },
+            .{ .name = "fs", .frame = "body" },
+        },
+    };
+    try expectFails(.{ .components = &.{}, .multibody = mb_spec }, error.DuplicateName);
+
+    const mb_bad: spec_mod.MultibodySpec = .{
+        .frames = &.{ .{ .name = "world" }, .{ .name = "body" } },
+        .joints = &.{.{
+            .name = "root",
+            .kind = .free,
+            .mode = .free,
+            .parent = "world",
+            .child = "body",
+            .initial_q = &.{ 0, 0, 0, 1, 0, 0, 0 },
+            .initial_u = &.{ 0, 0, 0, 0, 0, 0 },
+        }},
+        .frame_sensors = &.{.{ .name = "fs", .frame = "nope" }},
+    };
+    try expectFails(.{ .components = &.{}, .multibody = mb_bad }, error.UnknownMultibodyFrame);
 }
