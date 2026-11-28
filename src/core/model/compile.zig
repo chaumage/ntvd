@@ -4,18 +4,18 @@
 //!   1. measure       exact layout and byte count of the plan
 //!   2. externals     names and typed boundary signals
 //!   3. nodes         authored components, placements and initial states
-//!   4. connections   paths resolve, types agree; rigid attachments and cross-frame vectors
-//!                    become generated nodes
+//!   4. connections   paths resolve, types agree; cross-frame vectors become generated
+//!                    nodes
 //!   5. drivers       every `single` input has exactly one source
 //!   6. links         connections laid out per input port
-//!   7. order         feedthrough components sorted after their sources
+//!   7. order         components sorted after their signal sources
 //!
 //! The plan is carved from a caller-owned buffer. `bytesNeeded` and `compileInto` share the
 //! same spec-only connection classifier, so the required size and the actual layout cannot
 //! drift. A connection between two different frames becomes an ordinary `frame_transform`
 //! node, which inherits evaluation, validity and ordering from the rest of the graph.
 //!
-//! Algebraic loops (feedthrough components feeding each other in a cycle) are rejected for
+//! Algebraic loops (components feeding each other through signal inputs) are rejected for
 //! now. The way to break one is to make a state of it (a dynamic component) or to turn the
 //! loop variable into an external that an analysis solves for.
 
@@ -53,7 +53,6 @@ pub const CompileError = error{
     InvalidName,
     DuplicateName,
     InvalidParameter,
-    BadInitialState,
     BadPlacement,
     BadPath,
     UnknownComponent,
@@ -1017,7 +1016,6 @@ fn classifyOne(
         diag.set("connection {s} -> {s} has a non-finite gain", .{ c.from, c.to });
         return error.InvalidGain;
     }
-    // connections are signal-only in U2; rigid/airflow attachments removed.
     const from = try specSource(spec, c.from, diag);
     const to = try specTarget(spec, c.to, diag);
     try checkTypes(c, from, to, diag);
@@ -1029,8 +1027,6 @@ fn classifyOne(
         .generated = if (transform) |t| .{ .transform = t } else null,
     };
 }
-
-// rigid/airflow attachments removed in U1-U3 unification; connections are signal-only.
 
 fn checkTypes(
     c: spec_mod.ConnectionSpec,
@@ -1581,7 +1577,7 @@ fn layoutLinks(plan: *Plan, resolved: []const Resolved) void {
     assert(cursor == plan.n_links);
 }
 
-/// Kahn's algorithm. All component input dependencies constrain order; cycles are algebraic loops.
+/// Kahn's algorithm. All signal input dependencies constrain order; cycles are algebraic loops.
 fn orderNodes(
     plan: *Plan,
     resolved: []const Resolved,

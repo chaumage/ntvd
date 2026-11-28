@@ -6,7 +6,7 @@
 //!   * every input port is wired as its signature demands,
 //!   * every connection joins ports of compatible shape and quantity; a cross-frame vector
 //!     passes through a generated `frame_transform` node,
-//!   * the nodes are in an order where every feedthrough component comes after its sources.
+//!   * the nodes are in an order where every component comes after its signal sources.
 //!
 //! Evaluation is *total*: for any input, even NaN or infinity, it returns finite signals and
 //! a `Validity`. A component never sees a non-finite value; if one would reach it, the

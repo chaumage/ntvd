@@ -29,29 +29,37 @@ part of this project's safety model. `ReleaseFast` removes them, for benchmarkin
 
 ## What it looks like
 
-A wing in a shared airflow field, attached to a 6-DOF body. The compiler supplies local airflow
-at the wing's placement and turns its local wrench into a body wrench; the feedback loop through
-the body's state needs no algebraic solver. (Full version in `src/core/model/scenarios.zig`.)
+A small open-tree multibody aircraft: a free root body, frame sensors for kinematics, explicit
+`flow_supply` components for local airflow, and wing/thruster wrenches applied through
+`Spec.Multibody.frame_wrenches`. (Full version in `src/core/model/scenarios.zig`.)
 
 ```zig
 const spec: model.Spec = .{
     .components = &.{
-        .{ .name = "body", .component = .{ .body = .{ .six_dof = .{
-            .mass_kg = 2.0,
-            .inertia_kg_m2 = .{ .x = 0.5, .y = 1.0, .z = 1.5 },
+        .{ .name = "air", .component = .{ .air = .{ .fixed = .{
+            .density_kg_m3 = 1.225, .speed_of_sound_ms = 340.0,
         } } } },
-        .{ .name = "air",  .component = .{ .air = .{ .isa = .{} } } },
-        .{ .name = "flow", .component = .{ .airflow = .{ .freestream = .{} } } },
-        .{ .name = "wing", .component = .{ .wing = .{ .linear = .{ ... } } } },
+        .{ .name = "flow", .frame = "body",
+          .component = .{ .flow_supply = .{ .apply = .{} } } },
+        .{ .name = "wing", .frame = "body",
+          .component = .{ .wing = .{ .linear = .{ ... } } } },
     },
-    .externals = &.{
-        .{ .name = "altitude", .dim = base.dim.length },
-    },
+    .externals = &.{ .{ .name = "altitude", .dim = base.dim.length } },
     .connections = &.{
         .{ .from = "altitude", .to = "air.altitude" },
-        .{ .from = "air.density",        .to = "flow.density" },
+        .{ .from = "fs.linear_velocity", .to = "flow.linear_velocity" },
+        .{ .from = "fs.angular_rate", .to = "flow.angular_rate" },
+        .{ .from = "air.density", .to = "flow.density" },
         .{ .from = "air.speed_of_sound", .to = "flow.speed_of_sound" },
-        // U2+: frame kinematics/airflow supply come from multibody frame sensors (U3).
+        .{ .from = "flow.airflow", .to = "wing.airflow" },
+    },
+    .multibody = .{
+        .frames = &.{ .{ .name = "world" }, .{ .name = "body", .inertia = ... } },
+        .joints = &.{ .{ .name = "root", .kind = .free, .mode = .free,
+                         .parent = "world", .child = "body", ... } },
+        .frame_sensors = &.{ .{ .name = "fs", .frame = "body" } },
+        .frame_wrenches = &.{ .{ .frame = "body", .from = "wing.wrench" } },
+        .gravity_world = .{ .z = 9.80665 },
     },
 };
 
@@ -66,7 +74,7 @@ const plan = model.compileInto(&plan_storage, &spec, &diag) catch |err| {
     return err;
 };
 
-var ws_storage: [8 * 1024]u8 align(model.storage_alignment) = undefined;
+var ws_storage: [16 * 1024]u8 align(model.storage_alignment) = undefined;
 const ws = model.Workspace.into(plan, &ws_storage);
 ```
 
@@ -91,7 +99,7 @@ top-level directory, so adding a GUI or a CLI never disturbs the solver.
 | `src/io/` | planned | spec and result file formats |
 | `src/cli/` | planned | command-line front end |
 | `src/gui/` | planned | desktop graphical front end |
-| `test/` | | architecture fuzzer (placements, frames, rigid attachments), style checker |
+| `test/` | | architecture fuzzer (multibody, frames, signals, transforms), style checker |
 | `docs/` | | design decisions, style rules, how to add a component |
 
 Core layers depend only downward, and the build graph enforces it: a layer can import only the
@@ -111,9 +119,8 @@ modules it is given in `build.zig`. The same rule is reserved for the planned la
 
 Early. The skeleton is complete and tested end to end; the physics library is small. See the
 roadmap in `docs/DESIGN.md` for what exists and what is next (mission analysis, optimizer, file
-formats, more components). Trim and directional envelope are available; algebraic loops are
-still rejected by the compiler. The wing and thruster are 3D by default: one local airflow field
-in, one local wrench out, with the framework supplying that field at each component's placement.
-A 1D study fixes parameters in the same 3D model. The fuzzer covers the 3D placement, frame and
-airflow-supply rules, and the style checker protects the compiler's reserved generated-node
-name prefix.
+formats, more components). Open-tree multibody dynamics, trim, and directional envelope are available; algebraic loops and
+closed kinematic loops are out of scope. Components are 3D by default: local airflow in, local
+wrench out, with frame sensors and `flow_supply` providing moving-frame airflow. The fuzzer
+covers multibody specs, signal wiring, frame transforms, and total evaluation; the style checker
+protects the compiler's reserved generated-node name prefix.

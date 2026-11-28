@@ -1,7 +1,7 @@
 //! Multibody scenarios for analysis tests.
 //!
 //! Small, deterministic open-tree aircraft models. They use explicit multibody frames,
-//! frame sensors and frame-driven flow supply; no legacy body/point_mass components.
+//! frame sensors and frame-driven flow supply.
 
 const std = @import("std");
 const base = @import("base");

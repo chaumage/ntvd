@@ -116,7 +116,7 @@ pub const MultibodySpec = struct {
     frame_wrenches: []const MultibodyWrenchSpec = &.{},
     frame_sensors: []const MultibodyFrameSensorSpec = &.{},
     /// Uniform world-frame acceleration applied at each massive composite body's COM.
-    /// Zero disables gravity. World +z down matches `body.six_dof`.
+    /// Zero disables gravity. World +z down matches the NED world convention.
     gravity_world: base.Vec3 = .{},
 };
 

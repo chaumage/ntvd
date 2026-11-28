@@ -99,33 +99,20 @@ Connections are signal-only. Cross-frame semantics are explicit.
   transforms, velocity/acceleration/quat/wrench/airflow cross-frame transforms remain unsupported
   unless explicitly modeled.
 
-## 7. Body dynamics
+## 7. Multibody dynamics
 
-A plan has at most one six-degree-of-freedom body. Its state order is velocity, rate, position,
-attitude:
+Multibody state is explicit in `Spec.Multibody`: generalized coordinates `q` and speeds `u` are
+laid out by joint order. Free joints use `q=[position xyz, quat wxyz]`, `u=[linear body, angular body]`.
+Spherical joints use quaternion `q` and body angular `u`. Revolute/prismatic joints use scalar `q/u`.
 
-```
-velocity_body (3)   rate_body (3)   position_world (3)   attitude (4)
-```
+Kinematics, frame sensors, frame transforms, and forward dynamics are evaluated by the multibody
+solver (`M(q) u_dot + C(q,u) = tau`) over open trees. Gravity is applied as a uniform world
+acceleration configured on `MultibodySpec.gravity_world`.
 
-Newton-Euler in the rotating body frame, with the origin at the CG and diagonal inertia:
-
-```
-g_body    = conj(attitude) · (0, 0, +g)
-v_dot     = (F_mount + m g_body) / m - ω × v
-ω_dot     = I⁻¹ (M_mount - ω × (I ω))
-p_dot     = attitude · v
-attitude_dot = ½ attitude · (0, ω)
-```
-
-- The body is not feedthrough: its outputs depend on the state alone, so reading the attitude
-  cannot form an algebraic loop through the mount.
-- `gravity_m_s2` defaults to `g0` and zero disables gravity. Only principal moments of inertia
-  are modelled; products of inertia are a future extension.
-- Acceleration transforms are refused entirely; the generic cross-frame velocity transform still
-  refuses a local frame. Use the `airflow` source and an `.airflow` attachment (§6), whose
-  generated supply node applies the rate shift `omega x r`. Pure rotations between world and
-  body and the static placement transform of §2 are all the graph applies.
+- Frame sensors expose pose/twist from precomputed kinematics. Acceleration outputs are not exposed.
+- Cross-frame transform support is explicit: dynamic world<->local vec3 for multibody-local frames;
+  same-frame mount transforms for wrench/airflow as supported by compile rules. Unsupported
+  cross-frame cases return diagnostics; no silent fallback.
 
 ## 8. Spatial vectors
 
@@ -285,8 +272,7 @@ accelerations and frame wrenches are read from external or component-output sign
 node is read after normal evaluation; invalid node output, non-finite values or a bad multibody
 state invalidate the multibody step and leave derivatives finite and zero. An external wrench is
 taken as expressed in the declared multibody frame. A component local wrench is transformed by the
-component's `placement` before it enters the tree. World/body component wrench sources are
-rejected for now, and legacy `rigid` attachments are rejected when `Spec.multibody` is present.
+component's `placement` before it enters the multibody wrench application.
 `MultibodySpec.gravity_world` is an optional uniform world-frame acceleration. Zero disables it.
 When non-zero, `Plan.rhs` injects an implicit wrench per massive composite body at runtime:
 `g_body = R_wb^T * gravity_world`, `force = m * g_body`, `moment = com x force`, expressed at the

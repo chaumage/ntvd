@@ -6,19 +6,16 @@ constraints are explicitly out of scope.
 
 ## 1. Context
 
-The current core is a compiled dataflow graph: `Spec` is checked by `compile` into an immutable
+The core is a compiled dataflow graph: `Spec` is checked by `compile` into an immutable
 `Plan`, and evaluation is allocation-free. That structure stays.
 
-The current dynamics model is single-body. `body` owns mass and inertia and integrates the
-six-degree-of-freedom Newton-Euler equations. `point_mass` is a separate one-dimensional
-component. This is sufficient for early sizing, but it does not extend naturally to vehicles
-whose parts move relative to each other.
+The legacy single-body dynamics model (`body` + `point_mass` components) was sufficient for early
+sizing, but it did not extend naturally to vehicles whose parts move relative to each other.
+An earlier redesign proved the importance of separating inertia from force elements,
+elements, but it tied dynamics to generated algebraic rewrites and special cases.
 
-A previous redesign made the body massless, made mass a placed component, and had the compiler
-generate acceleration supplies plus a mass-balance solve. That proved the importance of
-separating inertia from the body, but it also tied dynamics to generated algebraic rewrites.
-It would need increasingly complex special cases for joint reactions, rotating masses, free
-joints, driven joints, prescribed motion and closed loops.
+The open-tree multibody unification replaced that path with first-class multibody topology and
+dynamics while keeping the compiled dataflow front end.
 
 A concrete future case is a VTOL whose motor assemblies tilt:
 
@@ -67,23 +64,20 @@ The important rule is:
 > Mass does not compute its own acceleration. Mass contributes inertia; the system solver
 > computes accelerations.
 
-## 3. Consequences for `point_mass` and `body`
+## 3. Consequences for legacy body/point-mass components
 
-`point_mass` becomes an inertial element, not a force law with a force input and an acceleration
-output. It carries mass, COM offset and optionally a full inertia about the COM. For a true point
-mass the rotational inertia about the COM is zero.
+`body` and `point_mass` are removed as component kinds. Inertia is declared in
+`Spec.Multibody.frames[].inertia`; joints and mobilizers define motion; force elements remain
+ordinary components that produce wrenches or actuator signals.
 
 At compile time:
 
-- a point mass welded to its parent is merged into that parent's composite rigid-body inertia;
-- a point mass behind a joint becomes a body attached by that joint;
-- a massless attachment remains a frame only;
-- a singular inertia is reported as a model error or resolved by explicit constraints, never
-  hidden with an arbitrary epsilon.
+- fixed/locked welded inertias are merged into composite rigid-body inertia;
+- a massless frame/placement is not a dynamic component;
+- singular or invalid inertia is reported, never hidden with an arbitrary epsilon.
 
-`body` becomes the vehicle frame and the source of pose, velocity and rate outputs. It no longer
-owns mass, gravity or Newton-Euler dynamics in the long term. Gravity becomes an explicit force
-field applied at each inertial body's COM.
+Gravity is an explicit uniform world acceleration (`MultibodySpec.gravity_world`) applied at each
+massive composite body's COM as an equivalent body-origin wrench.
 
 ## 4. Joint semantics
 
@@ -135,24 +129,20 @@ unsupported. Uniform gravity is configured on `MultibodySpec.gravity_world` and 
 runtime as an equivalent body-origin wrench per massive body using current body attitude and
 composite mass/COM.
 
-## 6. First milestone
+## 6. Implementation status
 
-The first implementation milestone is:
+The open-tree multibody scope is implemented:
 
-> A free-floating vehicle root with one or more welded point masses, plus one revolute joint
-> carrying a motor mass, with free and torque-driven modes.
+- Spatial algebra/inertia, topology, kinematics/Jacobians, RNEA/CRBA, dense FD/ABA.
+- Plan integration: `q/u` layout, initial state copy, kinematics precompute, frame sensors,
+  dynamic frame transforms, frame wrenches, uniform gravity, `rhs`/`evaluate`/`derivatives`.
+- Signal-only connections with explicit generated transforms; no legacy component state,
+  no attachments, no magic body frame.
+- Multibody trim and envelope analyses operate on root-joint bindings and `u_dot` residuals.
+- Deterministic architecture fuzz covers current multibody/signal contracts.
 
-That milestone proves spatial inertia, composite bodies, root free-flyer dynamics, joint
-dynamics and reaction wrenches. It is the target open-tree capability for this line of work.
-
-Minimum analytic checks:
-
-1. constant force on one mass gives `a = F / m`;
-2. off-center force gives moment `r x F`;
-3. welded masses match a directly composed inertia;
-4. pendulum under gravity and under applied torque matches hand-derived equations;
-5. prescribed motor rate produces the expected centripetal reaction;
-6. a free-floating root reproduces the current single-body model for equivalent data.
+Closed loops, couplers, constraint Jacobians/Lagrange multipliers, and post-integration closure
+projection remain out of scope.
 
 ## 7. Explicit non-goals for this decision
 

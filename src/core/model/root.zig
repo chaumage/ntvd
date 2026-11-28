@@ -25,6 +25,7 @@ pub const MultibodySpec = spec.MultibodySpec;
 pub const MultibodyFrameSpec = spec.MultibodyFrameSpec;
 pub const MultibodyJointSpec = spec.MultibodyJointSpec;
 pub const MultibodyWrenchSpec = spec.MultibodyWrenchSpec;
+pub const MultibodyFrameSensorSpec = spec.MultibodyFrameSensorSpec;
 
 pub const Plan = plan.Plan;
 pub const MultibodyPlan = plan.MultibodyPlan;

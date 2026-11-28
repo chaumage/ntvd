@@ -98,8 +98,7 @@ State those axes explicitly in the module header.
 
 In multibody specs, frame-bearing components declare `ComponentSpec.frame = "<multibody frame>"`
 and `placement` relative to that frame (`position_m`, intrinsic Z-Y-X `attitude_rad`). There is
-no magic body frame and no rigid/airflow attachment. Component wrenches are applied through
-`Spec.Multibody.frame_wrenches`.
+no magic body frame. Component wrenches are applied through `Spec.Multibody.frame_wrenches`.
 
 Never write frame math inside a kind. Use generated/wired signals instead: `frame_transform` for
 supported frame transforms, `frame_sensor` + `flow_supply` for moving-frame airflow.

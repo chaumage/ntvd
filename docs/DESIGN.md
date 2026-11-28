@@ -26,7 +26,7 @@ src/analysis/           steady analyses (built today)
 src/core/               the solver (built today)
   L4  solve        time integration, damped Newton; (planned) algebraic loops
   L3  model        Spec -> compile -> Plan (+ Workspace)
-  L2  components   contract + kinds (air, airflow, body, gain, wing, ...)
+  L2  components   contract + kinds (air, airflow, gain, wing, ...)
   L1  multibody    spatial algebra, spatial inertia, joints, rigid-body dynamics
   L0  base         dim, units, geometry, validity, tables, linalg, rng, atmosphere, limits
 ```
@@ -114,8 +114,8 @@ A port type is a `Shape` (how many flat slots it occupies), a physical `Dim`, a 
 | `airflow` | 8    | `Airflow`  | `.airflow`              | velocity, density, sound speed, rate |
 
 The shape is derived from the field type; the other properties are authored with helpers:
-`scalar(dim.speed)`, `vec3(dim.force, .force, .body)`, `quat(.body)`, `wrench(.local)`,
-`airflow(.local)`.
+`scalar(dim.speed)`, `vec3(dim.force, .force, .local)`, `quat(.local)`,
+`wrench(.local)`, `airflow(.local)`.
 A scalar has no frame; every wide port must name one. A physical vector quantity fixes its
 dimension, so a `velocity` port cannot be declared in metres. The compiler rejects a
 connection whose ports disagree on shape, quantity, frame or dimension.
@@ -170,7 +170,9 @@ signals; it applies placement `omega x r` and outputs a local `Airflow`.
 
 Component wrenches are applied to multibody through `Spec.Multibody.frame_wrenches`, targeting
 an explicit multibody frame. Cross-frame wrench transport across different multibody frames is
-unsupported. There is no magic body frame, no rigid attachment, and no airflow attachment.
+unsupported. There is no magic body frame and no attachment abstraction; cross-frame effects are
+expressed as explicit signals, generated transforms, frame sensors, `flow_supply`, and
+multibody frame wrenches.
 
 Structural mistakes are therefore caught once, when the model is built, never in a hot loop.
 
@@ -262,30 +264,21 @@ an external that an analysis solves for.
 | Newton | `src/core/solve/newton.zig` | linear and nonlinear roots, singular/bounded/divergent probes, step limit, bit-identical determinism |
 | Trim | `src/analysis/trim.zig` | level-flight lift/thrust balance, flight-condition binding, validity propagation, determinism |
 | Envelope | `src/analysis/envelope.zig` | glider terminal speed, thrust and lift limits, sweep symmetry, bit-reproducible ordering |
-| Fuzz | `test/fuzz_model.zig` | random valid and invalid architectures: compile never crashes, plans are sound, evaluation is total; generates placements, vector/wrench/airflow ports, cross-frame, rigid and airflow wires, and checks that its generator reaches every reachable error class |
+| Fuzz | `test/fuzz_model.zig` | random valid and invalid architectures: compile never crashes, plans are sound, evaluation is total; generates multibody frames/joints/wrenches/sensors, placements, vector/wrench/airflow ports, and cross-frame wires, and checks that its generator reaches every reachable error class |
 | Style | `test/tidy.zig` | the rules in `TIGER_STYLE.md`, including the reserved `__x_` generated-node prefix |
 
-The fuzzer has run 800 000 random architectures across several seeds in ReleaseSafe
-(about 110 000 compiled into plans) without a failure. Two compiler errors are intentionally
-outside its reach: `BodyHasNoAttitude` (the closed kind set has no body without an attitude
-output) and `TooManyGeneratedNodes` (64 connections cannot exceed the `u16` ceiling). They stay
-as defensive checks in `compile.zig`.
+The fuzzer runs deterministic seeded cases in Debug/ReleaseSafe. It reports compile coverage and
+keeps any intentionally unreachable defensive compile errors listed in the test itself.
 
 ## 6. Status and roadmap
 
-Done: base layer; component contract with dynamics and fidelity variants; ten kinds
-(`air`, `airflow`, `body`, `flow_supply`, `frame_transform`, `gain`, `load`, `point_mass`,
-`thruster`, `wing`); spec/compile/plan; RK4 integration; fuzzer; style checker;
-frame/placement conventions and geometry primitives (`Vec3`, `Quat`, `Rotation`); placements in
-the spec, generated cross-frame vector and airflow supply transforms, and single-wire rigid
-attachment (Phase 3); the 6-DOF body with Newton-Euler dynamics, gravity, quaternion kinematics
-and post-step normalization (Phase 4); field-supplied local airflow, `wing` linear and
-polar-table models that sample it, and a 3D thruster with a uniform local-airflow-to-wrench
-interface (Phase 5);
-a damped Newton solver and reduced level-flight trim (Phase 6); directional envelope with a glider terminal-velocity
-case, thrust/lift limits and a deterministic sweep driver (Phase 7); a fuzzer that generates
-placements, frames, airflow attachments and rigid wires and asserts error-class coverage, plus a style rule that
-protects the generated-node name prefix and the recorded architecture verdict (Phase 8).
+Done: base layer; component contract; spatial/multibody dynamics; open-tree multibody spec/plan
+integration; current component kinds (`air`, `airflow`, `command`, `flow_supply`,
+`frame_sensor`, `frame_transform`, `gain`, `load`, `thruster`, `wing`); spec/compile/plan;
+RK4 integration; damped Newton; multibody trim and directional envelope; deterministic
+architecture fuzzer; style checker. Legacy `body`/`point_mass` component kinds and
+attachment-era wiring have been removed in favor of explicit multibody frames, joints, sensors,
+frame wrenches, and signal-only connections.
 
 Next, roughly in order:
 
@@ -306,30 +299,24 @@ Next, roughly in order:
 
 ## 7. Known limitations
 
-- The 6-DOF body models principal inertia only (no products of inertia). Multibody frame
-  sensors expose frame-local twist and world pose; dynamic world<->local vector transforms are
-  supported for multibody-local frames. Same-multibody-frame wrench/airflow connections with
-  identical local placement/orientation pass through; different placements/orientations require
-  explicit transform/`flow_supply`. Cross-different-multibody-frame transforms and cross-frame
-  wrench transport remain unsupported. `flow_supply` is a normal component that takes frame-local
-  twist + atmosphere and applies `ω × r` at placement. Trim/envelope analyses operate on
-  multibody root-joint `q/u` bindings and `u_dot` residuals.
-- A `wing` has no intrinsic pitching moment: `wrench.moment` is zero. A measured moment model
-  is a future extension. Flow sampling is currently uniform at the field rate; non-uniform
-  atmospheric fields are not modelled.
-- The set of kinds is closed (a tagged union): adding one means editing `registry.zig`.
-  Third-party kinds would need a separate C-ABI variant.
+- Open-tree multibody only. Closed kinematic loops, couplers, constraint Jacobians, Lagrange
+  multipliers, and post-integration closure projection are out of scope.
+- Frame sensors expose pose/twist; frame-sensor acceleration is not exposed. Dynamic world<->local
+  vec3 transforms are supported for multibody-local frames. Same-multibody-frame wrench/airflow
+  connections with identical local placement/orientation pass through; wrench different-placement
+  same-frame cases use static mount transform; airflow with different local placement/orientation
+  is rejected and should be modeled via `flow_supply`. Cross-different-multibody-frame transforms
+  and cross-frame wrench transport remain unsupported with explicit diagnostics.
+- `wing` has no intrinsic pitching moment: `wrench.moment` is zero. Flow sampling is uniform at
+  the supplied airflow point; non-uniform atmospheric fields are not modeled.
+- Trim v1 solves symmetric, wings-level multibody trim by binding a free root joint and solving
+  root linear `u_dot` x/z residuals for alpha+control or alpha+speed. Side force/moments and
+  full six-residual trim need more unknowns/controls.
+- Envelope v1 trims along one world direction at a time and classifies limits from final binding
+  values. It scans before refining locally, but disconnected feasible sets beyond the first gap
+  are not reported. Directions are NED, so a vertical dive is `+z`.
 - Time integration is fixed-step explicit RK4 with externals held constant over a step. Stiff
-  systems and event handling (touchdown, takeoff) are not covered.
-- Trim v1 solves only symmetric, wings-level flight: α and one external at fixed speed, or α and
-  speed for a glider, against body x/z force derivatives. Side force and moments are assumed zero
-  by symmetry, not solved; full six-residual trim needs independent moment controls.
-- Envelope v1 trims along a single world direction at a time and classifies the limit from the
-  final binding values. It scans speed before refining locally, but a disconnected feasible set
-  beyond the first gap is not reported. Directions are NED, so a vertical dive is `+z`.
-- The fuzzer's coverage assertions exclude the two defensive compiler errors described in §5;
-  adding a body kind without an attitude, or raising the connection budget near the `u16`
-  ceiling, would make them reachable and should update that list.
+  systems and event handling are not covered.
+- The set of kinds is closed (a tagged union): adding one means editing `registry.zig`.
 - Tables are piecewise linear (1D and 2D). Smoother interpolation can be added behind the same
   `Lookup` interface.
-- Capacity limits are compile-time constants in `limits.zig`; raising them is a rebuild.

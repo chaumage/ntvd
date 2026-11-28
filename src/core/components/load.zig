@@ -1,8 +1,10 @@
 //! Load: a force and a moment applied at one point of a component.
 //!
-//! It is the authoring aid for rigid attachment: express the local force and moment, attach the
-//! component once, and the compiler mounts the wrench on the body. The echo outputs let a
-//! local-frame force or moment be wired to another local port without a hand-written rotate.
+//! A local force and moment applied at one point of a component.
+//!
+//! Use it to express a wrench in a component's local frame. The echo outputs let a local-frame
+//! force or moment be wired to another local port without a hand-written rotate. In multibody
+//! specs, wire `load.wrench` to `Spec.Multibody.frame_wrenches` for the target frame.
 //!
 //! Inputs   force [N], moment [N*m] in the component's local frame (summing)
 //! Output   wrench (local), plus force and moment echoes (local)
