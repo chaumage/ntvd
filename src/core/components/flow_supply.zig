@@ -27,11 +27,9 @@ pub const Apply = struct {
 
     pub fn outputs(
         self: *const Apply,
-        x: Model.State,
         u: Model.In,
         ctx: contract.Context,
     ) contract.Evaluated(Model.Out) {
-        _ = x;
         _ = ctx;
         contract.assertFiniteFields(u);
         const p = self.placement;
@@ -53,12 +51,10 @@ pub const Model = union(enum) {
 
     pub const In = struct { airflow: base.Airflow };
     pub const Out = struct { airflow: base.Airflow };
-    pub const State = struct {};
 
     pub const signature = contract.signature(Model, .{
         .in = .{ .airflow = contract.airflow(.body) },
         .out = .{ .airflow = contract.airflow(.local) },
-        .feedthrough = true,
     });
 
     pub fn validate(self: *const Model) contract.ParamCheck {
@@ -69,12 +65,11 @@ pub const Model = union(enum) {
 
     pub fn outputs(
         self: *const Model,
-        x: State,
         u: In,
         ctx: contract.Context,
     ) contract.Evaluated(Out) {
         return switch (self.*) {
-            inline else => |*m| m.outputs(x, u, ctx),
+            inline else => |*m| m.outputs(u, ctx),
         };
     }
 };
@@ -98,7 +93,7 @@ fn expectVec(expected: base.Vec3, actual: base.Vec3) !void {
 
 test "the supply adds the rate shift at an offset placement" {
     const model: Model = .{ .apply = .{ .placement = .{ .position = .{ .x = 1.0 } } } };
-    const out = model.outputs(.{}, .{ .airflow = bodyField() }, .{}).value.airflow;
+    const out = model.outputs(.{ .airflow = bodyField() }, .{}).value.airflow;
     // omega = +z, r = +x: omega x r = +y.
     try expectVec(.{ .x = 20.0, .y = 2.0 }, out.origin.velocity);
     try expectVec(.{ .z = 2.0 }, out.rate);
@@ -108,7 +103,7 @@ test "the supply adds the rate shift at an offset placement" {
 test "the supply rotates the field and rate into the local frame" {
     const yaw = base.Quat.fromEuler(0.0, 0.0, std.math.pi / 2.0);
     const model: Model = .{ .apply = .{ .placement = .{ .orientation = yaw } } };
-    const out = model.outputs(.{}, .{ .airflow = bodyField() }, .{}).value.airflow;
+    const out = model.outputs(.{ .airflow = bodyField() }, .{}).value.airflow;
     // Local +x is body +y, so body +x flow is local -y flow.
     try expectVec(.{ .y = -20.0 }, out.origin.velocity);
     try expectVec(.{ .z = 2.0 }, out.rate);
@@ -117,7 +112,7 @@ test "the supply rotates the field and rate into the local frame" {
 test "a sampled section differs from the origin under a local rate" {
     const yaw = base.Quat.fromEuler(0.0, 0.0, std.math.pi / 2.0);
     const model: Model = .{ .apply = .{ .placement = .{ .orientation = yaw } } };
-    const field = model.outputs(.{}, .{ .airflow = bodyField() }, .{}).value.airflow;
+    const field = model.outputs(.{ .airflow = bodyField() }, .{}).value.airflow;
     // Local +x is body +y; omega x p = (+z) x (+x) = +y.
     try expectVec(.{ .y = -20.0 }, field.sample(.{}).velocity);
     try expectVec(.{ .y = -18.0 }, field.sample(.{ .x = 1.0 }).velocity);

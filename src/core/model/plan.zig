@@ -73,10 +73,6 @@ pub const Node = struct {
     n_in: u8,
     /// Total output slots, the sum of the port widths.
     n_out: u8,
-    /// Total state slots, the sum of the port widths.
-    n_state: u8,
-    /// Offset of this node's first state slot in the state array.
-    state_offset: u16,
     /// Offset of this node's first output slot; the signal index is
     /// `n_external_slots + out_offset`.
     out_offset: u16,
@@ -149,10 +145,6 @@ pub const Plan = struct {
     order: []u16,
     links: []Link,
 
-    /// Initial state of the whole model, `n_states` long. Never written after compilation.
-    initial_state: []const f64,
-    /// State slots holding quaternions, normalized after each accepted step.
-    attitude_states: []u16,
     /// Optional reduced-coordinate tree compiled from `Spec.multibody`.
     multibody: ?*MultibodyPlan = null,
 
@@ -180,15 +172,15 @@ pub const Plan = struct {
 
         var worst: Validity = .valid;
         for (plan.order[0..plan.n_nodes]) |index| {
-            const v = plan.evaluateNode(&plan.nodes[index], x, ws);
+            const v = plan.evaluateNode(&plan.nodes[index], ws);
             ws.validity[index] = v;
             worst = worst.worst(v);
         }
         return worst.worst(evaluateMultibody(plan, x, ws));
     }
 
-    /// Time derivative of every state. Requires `evaluate` to have filled `ws` for the same
-    /// `x` and externals.
+    /// Time derivative of multibody states. Requires `evaluate` to have filled `ws` for the
+    /// same `x` and externals.
     pub fn derivatives(
         plan: *const Plan,
         x: []const f64,
@@ -197,13 +189,8 @@ pub const Plan = struct {
     ) Validity {
         assert(x.len == plan.n_states);
         assert(dx.len == plan.n_states);
-
-        var worst: Validity = .valid;
-        for (plan.nodes[0..plan.n_nodes]) |*node| {
-            if (node.n_state == 0) continue;
-            worst = worst.worst(plan.derivativesNode(node, x, ws, dx));
-        }
-        return worst.worst(plan.multibodyDerivatives(x, ws, dx));
+        @memset(dx, 0.0);
+        return plan.multibodyDerivatives(x, ws, dx);
     }
 
     /// `evaluate` followed by `derivatives`: dx/dt = f(x, externals).
@@ -218,54 +205,31 @@ pub const Plan = struct {
         return outputs.worst(plan.derivatives(x, ws, dx));
     }
 
-    /// Copies the compiled initial state into a caller-owned vector of exactly `n_states`.
+    /// Copies the compiled initial multibody state into a caller-owned vector of exactly
+    /// `n_states`.
     pub fn copyInitialState(plan: *const Plan, dest: []f64) void {
         assert(dest.len == plan.n_states);
-        @memcpy(dest, plan.initial_state);
+        @memset(dest, 0.0);
+        if (plan.multibody) |mb| {
+            const topo = &mb.topology;
+            @memcpy(dest[mb.q_offset..][0..topo.n_q], topo.q0[0..topo.n_q]);
+            @memcpy(dest[mb.u_offset..][0..topo.n_u], topo.u0[0..topo.n_u]);
+        }
     }
 
-    fn evaluateNode(plan: *const Plan, node: *const Node, x: []const f64, ws: *Workspace) Validity {
-        const n_in: usize = node.n_in;
-        var u: [limits.max_slots]f64 = @splat(0.0);
-        // A component without feedthrough is evaluated before its sources may be computed,
-        // and by contract ignores its inputs: it receives zeros.
-        if (node.component.signature().feedthrough) plan.gather(node, ws, u[0..n_in]);
-
-        const xs = x[node.state_offset..][0..node.n_state];
-        const out = ws.signals[plan.n_external_slots + node.out_offset ..][0..node.n_out];
-        if (!allFinite(xs) or !allFinite(u[0..n_in])) {
-            @memset(out, 0.0);
-            return .invalid;
-        }
-        const ctx: contract.Context = .{};
-        const v = node.component.outputs(xs, u[0..n_in], out, ctx);
-        if (!allFinite(out)) {
-            @memset(out, 0.0);
-            return .invalid;
-        }
-        return v;
-    }
-
-    fn derivativesNode(
-        plan: *const Plan,
-        node: *const Node,
-        x: []const f64,
-        ws: *const Workspace,
-        dx: []f64,
-    ) Validity {
+    fn evaluateNode(plan: *const Plan, node: *const Node, ws: *Workspace) Validity {
         const n_in: usize = node.n_in;
         var u: [limits.max_slots]f64 = @splat(0.0);
         plan.gather(node, ws, u[0..n_in]);
 
-        const xs = x[node.state_offset..][0..node.n_state];
-        const d = dx[node.state_offset..][0..node.n_state];
-        if (!allFinite(xs) or !allFinite(u[0..n_in])) {
-            @memset(d, 0.0);
+        const out = ws.signals[plan.n_external_slots + node.out_offset ..][0..node.n_out];
+        if (!allFinite(u[0..n_in])) {
+            @memset(out, 0.0);
             return .invalid;
         }
-        const v = node.component.derivatives(xs, u[0..n_in], d, .{});
-        if (!allFinite(d)) {
-            @memset(d, 0.0);
+        const v = node.component.outputs(u[0..n_in], out, .{});
+        if (!allFinite(out)) {
+            @memset(out, 0.0);
             return .invalid;
         }
         return v;
@@ -372,15 +336,26 @@ pub const Plan = struct {
         return plan.external_offsets[i];
     }
 
-    /// Index of "component.state" in the state array. For a wide state this is its first slot.
+    /// Index of "joint.q"/"joint.u"/"joint.qdot"/"joint.udot" in the flat multibody state/
+    /// derivative array.
     pub fn stateIndex(plan: *const Plan, text: []const u8) ?u16 {
+        const mb = plan.multibody orelse return null;
         const p = path.parse(text) catch return null;
         const port = p.port orelse return null;
-        const ni = plan.nodeIndex(p.head) orelse return null;
-        const node = &plan.nodes[ni];
-        const sig = node.component.signature();
-        const si = sig.stateIndex(port) orelse return null;
-        return node.state_offset + contract.slotsBefore(sig.states, si);
+        const joint_index = findMultibodyJoint(&mb.topology, p.head) orelse return null;
+        const joint = &mb.topology.joints[joint_index];
+        if (std.mem.eql(u8, port, "q")) return mb.q_offset + joint.q_offset;
+        if (std.mem.eql(u8, port, "u")) return mb.u_offset + joint.u_offset;
+        if (std.mem.eql(u8, port, "qdot")) return mb.q_offset + joint.q_offset;
+        if (std.mem.eql(u8, port, "udot")) return mb.u_offset + joint.u_offset;
+        return null;
+    }
+
+    fn findMultibodyJoint(topo: *const multibody.topology.Topology, name: []const u8) ?usize {
+        for (topo.joints[0..topo.n_joints], 0..) |*joint, i| {
+            if (joint.name.eql(name)) return i;
+        }
+        return null;
     }
 };
 
@@ -492,7 +467,7 @@ fn readFrameWrench(
         },
     };
     if (!local.isFinite()) return false;
-    const evaluated = source.transform.outputs(.{}, .{ .wrench = local }, .{});
+    const evaluated = source.transform.outputs(.{ .wrench = local }, .{});
     if (!evaluated.value.wrench.isFinite()) return false;
     dest.wrench = multibody.spatial.Wrench6.fromBase(evaluated.value.wrench);
     dest.frame = source.frame;

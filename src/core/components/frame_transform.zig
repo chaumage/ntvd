@@ -42,11 +42,9 @@ pub const Apply = struct {
 
     pub fn outputs(
         self: *const Apply,
-        x: Model.State,
         u: Model.In,
         ctx: contract.Context,
     ) contract.Evaluated(Model.Out) {
-        _ = x;
         _ = ctx;
         contract.assertFiniteFields(u);
         const q = self.effective(u.q);
@@ -83,7 +81,6 @@ pub const Model = union(enum) {
         v: base.Vec3 = .{},
         wrench: base.Wrench = .{},
     };
-    pub const State = struct {};
 
     pub const signature = contract.signature(Model, .{
         .in = .{
@@ -97,7 +94,6 @@ pub const Model = union(enum) {
             .v = contract.vec3(base.dim.length, .scalar, .local),
             .wrench = contract.wrench(.local),
         },
-        .feedthrough = true,
     });
 
     pub fn validate(self: *const Model) contract.ParamCheck {
@@ -108,12 +104,11 @@ pub const Model = union(enum) {
 
     pub fn outputs(
         self: *const Model,
-        x: State,
         u: In,
         ctx: contract.Context,
     ) contract.Evaluated(Out) {
         return switch (self.*) {
-            inline else => |*m| m.outputs(x, u, ctx),
+            inline else => |*m| m.outputs(u, ctx),
         };
     }
 };
@@ -133,7 +128,7 @@ test "rotate applies the pre-rotation to a vector" {
         .mode = .rotate,
         .pre = base.Quat.fromEuler(0.0, 0.0, std.math.pi / 2.0),
     } };
-    const r = m.outputs(.{}, .{ .v = .{ .x = 1.0 } }, .{});
+    const r = m.outputs(.{ .v = .{ .x = 1.0 } }, .{});
     try expectVec(.{ .y = 1.0 }, r.value.v);
     try std.testing.expectEqual(base.Validity.valid, r.validity);
 }
@@ -143,8 +138,8 @@ test "a dynamic conjugate maps world back to body" {
     const direct: Model = .{ .apply = .{ .mode = .rotate, .dynamic = .direct } };
     const inverse: Model = .{ .apply = .{ .mode = .rotate, .dynamic = .conjugate } };
     const v = base.Vec3{ .x = 1.0 };
-    try expectVec(.{ .y = 1.0 }, direct.outputs(.{}, .{ .v = v, .q = yaw }, .{}).value.v);
-    try expectVec(.{ .y = -1.0 }, inverse.outputs(.{}, .{ .v = v, .q = yaw }, .{}).value.v);
+    try expectVec(.{ .y = 1.0 }, direct.outputs(.{ .v = v, .q = yaw }, .{}).value.v);
+    try expectVec(.{ .y = -1.0 }, inverse.outputs(.{ .v = v, .q = yaw }, .{}).value.v);
 }
 
 test "mount rotates the force and translates the moment by r cross F" {
@@ -155,7 +150,7 @@ test "mount rotates the force and translates the moment by r cross F" {
         .pre = base.Quat.fromEuler(0.0, 0.0, std.math.pi / 2.0),
         .r = .{ .z = -0.4 },
     } };
-    const r = m.outputs(.{}, .{ .wrench = .{ .force = .{ .x = 2.0 } } }, .{});
+    const r = m.outputs(.{ .wrench = .{ .force = .{ .x = 2.0 } } }, .{});
     try expectVec(.{ .y = 2.0 }, r.value.wrench.force);
     try expectVec(.{ .x = 0.8 }, r.value.wrench.moment);
 }

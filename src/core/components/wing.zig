@@ -38,12 +38,10 @@ pub const Model = union(enum) {
 
     pub const In = struct { airflow: base.Airflow = .{} };
     pub const Out = struct { wrench: base.Wrench };
-    pub const State = struct {};
 
     pub const signature = contract.signature(Model, .{
         .in = .{ .airflow = contract.airflow(.local) },
         .out = .{ .wrench = contract.wrench(.local) },
-        .feedthrough = true,
     });
 
     pub fn validate(self: *const Model) contract.ParamCheck {
@@ -54,12 +52,11 @@ pub const Model = union(enum) {
 
     pub fn outputs(
         self: *const Model,
-        x: State,
         u: In,
         ctx: contract.Context,
     ) contract.Evaluated(Out) {
         return switch (self.*) {
-            inline else => |*m| m.outputs(x, u, ctx),
+            inline else => |*m| m.outputs(u, ctx),
         };
     }
 };
@@ -173,11 +170,9 @@ pub const Linear = struct {
 
     pub fn outputs(
         self: *const Linear,
-        x: Model.State,
         u: Model.In,
         ctx: contract.Context,
     ) contract.Evaluated(Model.Out) {
-        _ = x;
         _ = ctx;
         contract.assertFiniteFields(u);
         assert(contract.isFinite(self.cy_beta_per_rad));
@@ -220,11 +215,9 @@ pub const PolarTable = struct {
 
     pub fn outputs(
         self: *const PolarTable,
-        x: Model.State,
         u: Model.In,
         ctx: contract.Context,
     ) contract.Evaluated(Model.Out) {
-        _ = x;
         _ = ctx;
         contract.assertFiniteFields(u);
         assert(contract.isFinite(self.cy_beta_per_rad));
@@ -273,7 +266,7 @@ fn forceOf(r: contract.Evaluated(Model.Out)) base.Vec3 {
 
 test "a linear wing matches the hand calculation and builds a local wrench" {
     const m: Model = .{ .linear = sampleWing() };
-    const r = m.outputs(.{}, sample_flow, .{});
+    const r = m.outputs(sample_flow, .{});
     const q_s = 0.5 * 1.225 * 30.0 * 30.0 * 1.2;
     const cl = 5.0 * 0.05;
     const cd = 0.02 + cl * cl / (std.math.pi * 0.9 * 8.0);
@@ -289,7 +282,7 @@ test "a linear wing matches the hand calculation and builds a local wrench" {
 
 test "positive alpha lifts along local -z and drags along local -x" {
     const m: Model = .{ .linear = sampleWing() };
-    const r = m.outputs(.{}, sample_flow, .{});
+    const r = m.outputs(sample_flow, .{});
     try std.testing.expect(forceOf(r).z < 0.0);
     try std.testing.expect(forceOf(r).x < 0.0);
 }
@@ -300,11 +293,11 @@ test "positive beta gives a side force along local +y" {
     const m: Model = .{ .linear = wing };
     const beta = 0.1;
     const u = flowInput(0.05, beta, 30.0, 1.225);
-    const r = m.outputs(.{}, u, .{});
+    const r = m.outputs(u, .{});
     const expected = 0.5 * 1.225 * 30.0 * 30.0 * wing.area_m2 *
         wing.cy_beta_per_rad * beta;
     try std.testing.expectApproxEqRel(expected, forceOf(r).y, 1e-12);
-    try std.testing.expect(m.outputs(.{}, flowInput(0.05, -beta, 30.0, 1.225), .{})
+    try std.testing.expect(m.outputs(flowInput(0.05, -beta, 30.0, 1.225), .{})
         .value.wrench.force.y < 0.0);
 }
 
@@ -314,7 +307,7 @@ test "an elliptic wing has induced drag CL^2 / (pi AR)" {
     wing.oswald = 1.0;
     const m: Model = .{ .linear = wing };
     const u = flowInput(0.1, 0.0, 25.0, 1.1);
-    const r = m.outputs(.{}, u, .{});
+    const r = m.outputs(u, .{});
     const q_s = 0.5 * 1.1 * 25.0 * 25.0 * wing.area_m2;
     const cl = -forceOf(r).z / q_s;
     const cdi = -forceOf(r).x / q_s;
@@ -335,13 +328,13 @@ test "forces scale with area, density and speed squared" {
         bigger.area_m2 *= k;
         const scaled_area: Model = .{ .linear = bigger };
 
-        const a = one.outputs(.{}, u, .{}).value.wrench.force;
-        const b = scaled_area.outputs(.{}, u, .{}).value.wrench.force;
+        const a = one.outputs(u, .{}).value.wrench.force;
+        const b = scaled_area.outputs(u, .{}).value.wrench.force;
         try std.testing.expectApproxEqRel(k * a.x, b.x, 1e-12);
         try std.testing.expectApproxEqRel(k * a.z, b.z, 1e-12);
 
         const faster = flowInput(alpha, 0.0, speed * k, density);
-        const c = one.outputs(.{}, faster, .{}).value.wrench.force;
+        const c = one.outputs(faster, .{}).value.wrench.force;
         try std.testing.expectApproxEqRel(k * k * a.x, c.x, 1e-12);
     }
 }
@@ -350,16 +343,16 @@ test "negative density clears the wrench and flags it" {
     var wing = sampleWing();
     wing.cy_beta_per_rad = 1.0;
     const m: Model = .{ .linear = wing };
-    const r = m.outputs(.{}, flowInput(0.05, 0.1, 30.0, -1.0), .{});
+    const r = m.outputs(flowInput(0.05, 0.1, 30.0, -1.0), .{});
     try std.testing.expectEqual(base.Validity.invalid, r.validity);
     try std.testing.expectEqualDeep(base.Wrench.zero, r.value.wrench);
 }
 
 test "beyond stall the result is clamped and flagged" {
     const m: Model = .{ .linear = sampleWing() };
-    const past = m.outputs(.{}, flowInput(0.6, 0.0, 30.0, 1.225), .{});
+    const past = m.outputs(flowInput(0.6, 0.0, 30.0, 1.225), .{});
     try std.testing.expectEqual(base.Validity.beyond_envelope, past.validity);
-    const at_stall = m.outputs(.{}, flowInput(0.3, 0.0, 30.0, 1.225), .{});
+    const at_stall = m.outputs(flowInput(0.3, 0.0, 30.0, 1.225), .{});
     try std.testing.expectApproxEqAbs(
         at_stall.value.wrench.force.x,
         past.value.wrench.force.x,
@@ -415,8 +408,8 @@ test "a table sampled from the analytic model gives nearly the same answer" {
             rng.range(5.0, 60.0),
             rng.range(0.8, 1.3),
         );
-        const a = analytic.outputs(.{}, u, .{});
-        const b = measured.outputs(.{}, u, .{});
+        const a = analytic.outputs(u, .{});
+        const b = measured.outputs(u, .{});
         try std.testing.expectEqual(base.Validity.valid, b.validity);
         try std.testing.expectApproxEqAbs(-forceOf(a).z, -forceOf(b).z, 1e-9);
         try std.testing.expectApproxEqRel(-forceOf(a).x, -forceOf(b).x, 0.01);
@@ -428,7 +421,7 @@ test "outside the measured alpha range the table flags the result" {
     const measured: Model = .{ .polar_table = try sampledPolar(sampleWing()) };
     try std.testing.expectEqual(
         base.Validity.beyond_envelope,
-        measured.outputs(.{}, flowInput(0.9, 0.0, 30.0, 1.225), .{}).validity,
+        measured.outputs(flowInput(0.9, 0.0, 30.0, 1.225), .{}).validity,
     );
 }
 

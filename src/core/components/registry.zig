@@ -16,26 +16,22 @@ const contract = @import("contract.zig");
 
 pub const air = @import("air.zig");
 pub const airflow = @import("airflow.zig");
-pub const body = @import("body.zig");
 pub const command = @import("command.zig");
 pub const flow_supply = @import("flow_supply.zig");
 pub const frame_transform = @import("frame_transform.zig");
 pub const gain = @import("gain.zig");
 pub const load = @import("load.zig");
-pub const point_mass = @import("point_mass.zig");
 pub const thruster = @import("thruster.zig");
 pub const wing = @import("wing.zig");
 
 pub const Component = union(enum) {
     air: air.Model,
     airflow: airflow.Model,
-    body: body.Model,
     command: command.Model,
     flow_supply: flow_supply.Model,
     frame_transform: frame_transform.Model,
     gain: gain.Model,
     load: load.Model,
-    point_mass: point_mass.Model,
     thruster: thruster.Model,
     wing: wing.Model,
 
@@ -57,25 +53,12 @@ pub const Component = union(enum) {
 
     pub fn outputs(
         self: *const Component,
-        x: []const f64,
         u: []const f64,
         y: []f64,
         ctx: contract.Context,
     ) base.Validity {
         return switch (self.*) {
-            inline else => |*m| contract.outputsFlat(@TypeOf(m.*), m, x, u, y, ctx),
-        };
-    }
-
-    pub fn derivatives(
-        self: *const Component,
-        x: []const f64,
-        u: []const f64,
-        dx: []f64,
-        ctx: contract.Context,
-    ) base.Validity {
-        return switch (self.*) {
-            inline else => |*m| contract.derivativesFlat(@TypeOf(m.*), m, x, u, dx, ctx),
+            inline else => |*m| contract.outputsFlat(@TypeOf(m.*), m, u, y, ctx),
         };
     }
 
@@ -129,8 +112,8 @@ test "flat evaluation through the union matches the typed model" {
     const c: Component = .{ .thruster = model };
     var y: [6]f64 = undefined;
     const u = [_]f64{ 12.0, 0.0, 0.0, 1.225, 340.0, 0.0, 0.0, 0.0, 0.5 };
-    const v = c.outputs(&.{}, &u, &y, .{});
-    const typed = model.outputs(.{}, .{
+    const v = c.outputs(&u, &y, .{});
+    const typed = model.outputs(.{
         .airflow = .{ .origin = .{ .velocity = .{ .x = 12.0 } } },
         .throttle = 0.5,
     }, .{});
@@ -141,18 +124,4 @@ test "flat evaluation through the union matches the typed model" {
     try std.testing.expectEqual(typed.value.wrench.moment.y, y[4]);
     try std.testing.expectEqual(typed.value.wrench.moment.z, y[5]);
     try std.testing.expectEqual(typed.validity, v);
-}
-
-test "stateless kinds have nothing to differentiate" {
-    const c: Component = .{ .gain = .{ .linear = .{ .k = 2.0 } } };
-    var none: [0]f64 = .{};
-    try std.testing.expectEqual(base.Validity.valid, c.derivatives(&.{}, &.{1.0}, &none, .{}));
-}
-
-test "a dynamic kind exposes derivatives through the union" {
-    const c: Component = .{ .point_mass = .{ .rigid = .{ .mass_kg = 4.0 } } };
-    var dx: [2]f64 = undefined;
-    _ = c.derivatives(&.{ 2.0, 0.0 }, &.{8.0}, &dx, .{});
-    try std.testing.expectEqual(@as(f64, 2.0), dx[0]);
-    try std.testing.expectEqual(@as(f64, 2.0), dx[1]);
 }

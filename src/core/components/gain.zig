@@ -1,7 +1,7 @@
 //! Gain: y = k * x on dimensionless signals.
 //!
 //! The smallest useful component: efficiencies, load factors, safety margins and unit-free
-//! corrections are all gains. It is also the simplest kind with feedthrough, which makes it
+//! corrections are all gains. It is a simple stateless mapping, which makes it
 //! the natural building block for testing how the model compiler handles loops.
 //!
 //! Models
@@ -15,12 +15,10 @@ pub const Model = union(enum) {
 
     pub const In = struct { x: f64 };
     pub const Out = struct { y: f64 };
-    pub const State = struct {};
 
     pub const signature = contract.signature(Model, .{
         .in = .{ .x = contract.scalar(base.dim.dimensionless) },
         .out = .{ .y = contract.scalar(base.dim.dimensionless) },
-        .feedthrough = true,
     });
 
     pub fn validate(self: *const Model) contract.ParamCheck {
@@ -31,12 +29,11 @@ pub const Model = union(enum) {
 
     pub fn outputs(
         self: *const Model,
-        x: State,
         u: In,
         ctx: contract.Context,
     ) contract.Evaluated(Out) {
         return switch (self.*) {
-            inline else => |*m| m.outputs(x, u, ctx),
+            inline else => |*m| m.outputs(u, ctx),
         };
     }
 };
@@ -51,11 +48,9 @@ pub const Linear = struct {
 
     pub fn outputs(
         self: *const Linear,
-        x: Model.State,
         u: Model.In,
         ctx: contract.Context,
     ) contract.Evaluated(Model.Out) {
-        _ = x;
         _ = ctx;
         contract.assertFiniteFields(u);
         return .{ .value = .{ .y = self.k * u.x } };
@@ -64,7 +59,7 @@ pub const Linear = struct {
 
 test "linear gain multiplies" {
     const m: Model = .{ .linear = .{ .k = -2.5 } };
-    const r = m.outputs(.{}, .{ .x = 4.0 }, .{});
+    const r = m.outputs(.{ .x = 4.0 }, .{});
     try @import("std").testing.expectEqual(@as(f64, -10.0), r.value.y);
     try @import("std").testing.expectEqual(base.Validity.valid, r.validity);
 }

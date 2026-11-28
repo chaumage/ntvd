@@ -160,6 +160,8 @@ pub const Topology = struct {
     joints: [limits.max_joints]Joint = undefined,
     /// `bodies[0]` is the static world body.
     bodies: [limits.max_bodies]Body = undefined,
+    q0: [limits.max_q]f64 = @splat(0.0),
+    u0: [limits.max_u]f64 = @splat(0.0),
 
     n_frames: u16,
     n_joints: u16,

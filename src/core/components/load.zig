@@ -7,7 +7,7 @@
 //! Inputs   force [N], moment [N*m] in the component's local frame (summing)
 //! Output   wrench (local), plus force and moment echoes (local)
 //!
-//! Stateless and feedthrough: it only groups its inputs.
+//! Stateless: it only groups its inputs.
 
 const std = @import("std");
 const base = @import("base");
@@ -25,7 +25,6 @@ pub const Model = union(enum) {
         force: base.Vec3,
         moment: base.Vec3,
     };
-    pub const State = struct {};
 
     pub const signature = contract.signature(Model, .{
         .in = .{
@@ -38,7 +37,6 @@ pub const Model = union(enum) {
             .force = contract.vec3(base.dim.force, .force, .local),
             .moment = contract.vec3(base.dim.moment, .moment, .local),
         },
-        .feedthrough = true,
     });
 
     pub fn validate(self: *const Model) contract.ParamCheck {
@@ -49,12 +47,11 @@ pub const Model = union(enum) {
 
     pub fn outputs(
         self: *const Model,
-        x: State,
         u: In,
         ctx: contract.Context,
     ) contract.Evaluated(Out) {
         return switch (self.*) {
-            inline else => |*m| m.outputs(x, u, ctx),
+            inline else => |*m| m.outputs(u, ctx),
         };
     }
 };
@@ -67,12 +64,10 @@ pub const Point = struct {
 
     pub fn outputs(
         self: *const Point,
-        x: Model.State,
         u: Model.In,
         ctx: contract.Context,
     ) contract.Evaluated(Model.Out) {
         _ = self;
-        _ = x;
         _ = ctx;
         contract.assertFiniteFields(u);
         return .{ .value = .{
@@ -93,7 +88,7 @@ test "load groups a force and a moment into a local wrench" {
         .force = .{ .x = 4.0, .y = -1.0 },
         .moment = .{ .z = 2.5 },
     };
-    const r = m.outputs(.{}, u, .{});
+    const r = m.outputs(u, .{});
     try std.testing.expectEqual(@as(f64, 4.0), r.value.wrench.force.x);
     try std.testing.expectEqual(@as(f64, -1.0), r.value.wrench.force.y);
     try std.testing.expectEqual(@as(f64, 2.5), r.value.wrench.moment.z);

@@ -36,7 +36,6 @@ pub const Model = union(enum) {
         throttle: f64 = 0.0,
     };
     pub const Out = struct { wrench: base.Wrench };
-    pub const State = struct {};
 
     pub const signature = contract.signature(Model, .{
         .in = .{
@@ -44,7 +43,6 @@ pub const Model = union(enum) {
             .throttle = contract.scalar(base.dim.dimensionless),
         },
         .out = .{ .wrench = contract.wrench(.local) },
-        .feedthrough = true,
     });
 
     pub fn validate(self: *const Model) contract.ParamCheck {
@@ -55,12 +53,11 @@ pub const Model = union(enum) {
 
     pub fn outputs(
         self: *const Model,
-        x: State,
         u: In,
         ctx: contract.Context,
     ) contract.Evaluated(Out) {
         return switch (self.*) {
-            inline else => |*m| m.outputs(x, u, ctx),
+            inline else => |*m| m.outputs(u, ctx),
         };
     }
 };
@@ -117,11 +114,9 @@ pub const LinearDecay = struct {
 
     pub fn outputs(
         self: *const LinearDecay,
-        x: Model.State,
         u: Model.In,
         ctx: contract.Context,
     ) contract.Evaluated(Model.Out) {
-        _ = x;
         _ = ctx;
         assert(contract.isPositive(self.static_thrust_n));
         assert(contract.isPositive(self.max_speed_ms));
@@ -163,11 +158,9 @@ pub const SpeedTable = struct {
 
     pub fn outputs(
         self: *const SpeedTable,
-        x: Model.State,
         u: Model.In,
         ctx: contract.Context,
     ) contract.Evaluated(Model.Out) {
-        _ = x;
         _ = ctx;
         assert(contract.isNonNegative(self.max_crossflow_ms));
         assert(self.moment_nm.isFinite());
@@ -209,12 +202,12 @@ fn flowAt(velocity: base.Vec3, throttle: f64) Model.In {
 
 test "linear decay along the local axis at known points" {
     const m: Model = .{ .linear_decay = sampleThruster() };
-    const static = m.outputs(.{}, axialFlight(0.0, 1.0), .{});
+    const static = m.outputs(axialFlight(0.0, 1.0), .{});
     try std.testing.expectEqual(@as(f64, 40.0), static.value.wrench.force.x);
     try std.testing.expectEqual(base.Validity.valid, static.validity);
-    const half = m.outputs(.{}, axialFlight(30.0, 1.0), .{});
+    const half = m.outputs(axialFlight(30.0, 1.0), .{});
     try std.testing.expectApproxEqAbs(@as(f64, 20.0), half.value.wrench.force.x, 1e-12);
-    const at_vmax = m.outputs(.{}, axialFlight(60.0, 1.0), .{});
+    const at_vmax = m.outputs(axialFlight(60.0, 1.0), .{});
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), at_vmax.value.wrench.force.x, 1e-12);
     try std.testing.expectEqual(base.Validity.valid, at_vmax.validity);
 }
@@ -230,7 +223,7 @@ test "the input is local airflow and the output is a wrench" {
     try std.testing.expectEqual(contract.Frame.local, sig.inputs[0].ptype.frame);
 
     const m: Model = .{ .linear_decay = sampleThruster() };
-    const r = m.outputs(.{}, flowAt(.{ .x = 30.0, .y = 2.0, .z = 1.0 }, 1.0), .{});
+    const r = m.outputs(flowAt(.{ .x = 30.0, .y = 2.0, .z = 1.0 }, 1.0), .{});
     try std.testing.expectEqual(@as(f64, 0.0), r.value.wrench.force.y);
     try std.testing.expectEqual(@as(f64, 0.0), r.value.wrench.force.z);
     try std.testing.expectEqualDeep(base.Wrench.zero.moment, r.value.wrench.moment);
@@ -238,12 +231,12 @@ test "the input is local airflow and the output is a wrench" {
 
 test "lateral flow leaves axial thrust alone until the crossflow limit" {
     const m: Model = .{ .linear_decay = sampleThruster() };
-    const axial = m.outputs(.{}, axialFlight(30.0, 1.0), .{});
-    const mild = m.outputs(.{}, flowAt(.{ .x = 30.0, .y = 2.0, .z = 1.0 }, 1.0), .{});
+    const axial = m.outputs(axialFlight(30.0, 1.0), .{});
+    const mild = m.outputs(flowAt(.{ .x = 30.0, .y = 2.0, .z = 1.0 }, 1.0), .{});
     try std.testing.expectEqual(axial.value.wrench.force.x, mild.value.wrench.force.x);
     try std.testing.expectEqual(base.Validity.valid, mild.validity);
 
-    const strong = m.outputs(.{}, flowAt(.{ .x = 30.0, .y = 10.0 }, 1.0), .{});
+    const strong = m.outputs(flowAt(.{ .x = 30.0, .y = 10.0 }, 1.0), .{});
     try std.testing.expectEqual(base.Validity.beyond_envelope, strong.validity);
     try std.testing.expectEqual(axial.value.wrench.force.x, strong.value.wrench.force.x);
 }
@@ -252,7 +245,7 @@ test "the field rate is irrelevant at the intake origin" {
     const m: Model = .{ .linear_decay = sampleThruster() };
     var u = axialFlight(30.0, 1.0);
     u.airflow.rate = .{ .z = 50.0 };
-    const r = m.outputs(.{}, u, .{});
+    const r = m.outputs(u, .{});
     try std.testing.expectApproxEqAbs(@as(f64, 20.0), r.value.wrench.force.x, 1e-12);
     try std.testing.expectEqual(base.Validity.valid, r.validity);
 }
@@ -260,16 +253,16 @@ test "the field rate is irrelevant at the intake origin" {
 test "the configured local moment reaches the output wrench" {
     var m = sampleThruster();
     m.moment_nm = .{ .x = 1.0, .y = -2.0, .z = 0.5 };
-    const r = (Model{ .linear_decay = m }).outputs(.{}, axialFlight(30.0, 1.0), .{});
+    const r = (Model{ .linear_decay = m }).outputs(axialFlight(30.0, 1.0), .{});
     try std.testing.expectEqualDeep(m.moment_nm, r.value.wrench.moment);
 }
 
 test "reverse and over-speed axial flow are flagged and clamped" {
     const m: Model = .{ .linear_decay = sampleThruster() };
-    const back = m.outputs(.{}, axialFlight(-5.0, 1.0), .{});
+    const back = m.outputs(axialFlight(-5.0, 1.0), .{});
     try std.testing.expectEqual(base.Validity.beyond_envelope, back.validity);
     try std.testing.expectEqual(@as(f64, 40.0), back.value.wrench.force.x);
-    const fast = m.outputs(.{}, axialFlight(90.0, 1.0), .{});
+    const fast = m.outputs(axialFlight(90.0, 1.0), .{});
     try std.testing.expectEqual(base.Validity.beyond_envelope, fast.validity);
     try std.testing.expectEqual(@as(f64, 0.0), fast.value.wrench.force.x);
 }
@@ -280,14 +273,14 @@ test "thrust scales with throttle and clamps an out of range setting" {
     for (0..2000) |_| {
         const v = rng.range(0.0, 100.0);
         const k = rng.range(0.0, 1.0);
-        const full = m.outputs(.{}, axialFlight(v, 1.0), .{}).value.wrench.force.x;
-        const part = m.outputs(.{}, axialFlight(v, k), .{}).value.wrench.force.x;
+        const full = m.outputs(axialFlight(v, 1.0), .{}).value.wrench.force.x;
+        const part = m.outputs(axialFlight(v, k), .{}).value.wrench.force.x;
         try std.testing.expectApproxEqAbs(k * full, part, 1e-12);
         try std.testing.expect(part >= 0.0);
     }
-    const over = m.outputs(.{}, axialFlight(10.0, 1.5), .{});
+    const over = m.outputs(axialFlight(10.0, 1.5), .{});
     try std.testing.expectEqual(base.Validity.beyond_envelope, over.validity);
-    const full = m.outputs(.{}, axialFlight(10.0, 1.0), .{});
+    const full = m.outputs(axialFlight(10.0, 1.0), .{});
     try std.testing.expectEqual(full.value.wrench.force.x, over.value.wrench.force.x);
 }
 
@@ -312,8 +305,8 @@ test "a measured table reproduces the analytic model it was sampled from" {
     var rng = base.Rng.init(6);
     for (0..2000) |_| {
         const u = axialFlight(rng.range(0.0, 60.0), rng.range(0.0, 1.0));
-        const a = analytic.outputs(.{}, u, .{});
-        const b = measured.outputs(.{}, u, .{});
+        const a = analytic.outputs(u, .{});
+        const b = measured.outputs(u, .{});
         try std.testing.expectApproxEqAbs(
             a.value.wrench.force.x,
             b.value.wrench.force.x,
@@ -321,7 +314,7 @@ test "a measured table reproduces the analytic model it was sampled from" {
         );
         try std.testing.expectEqual(base.Validity.valid, b.validity);
     }
-    const reverse = measured.outputs(.{}, axialFlight(-1.0, 1.0), .{});
+    const reverse = measured.outputs(axialFlight(-1.0, 1.0), .{});
     try std.testing.expectEqual(base.Validity.beyond_envelope, reverse.validity);
     try std.testing.expectEqual(@as(f64, 40.0), reverse.value.wrench.force.x);
 }

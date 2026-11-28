@@ -28,7 +28,6 @@ pub const Model = union(enum) {
         speed_of_sound: f64 = 0.0,
     };
     pub const Out = struct { airflow: base.Airflow };
-    pub const State = struct {};
 
     pub const signature = contract.signature(Model, .{
         .in = .{
@@ -38,7 +37,6 @@ pub const Model = union(enum) {
             .speed_of_sound = contract.scalar(base.dim.speed),
         },
         .out = .{ .airflow = contract.airflow(.body) },
-        .feedthrough = true,
     });
 
     pub fn validate(self: *const Model) contract.ParamCheck {
@@ -49,12 +47,11 @@ pub const Model = union(enum) {
 
     pub fn outputs(
         self: *const Model,
-        x: State,
         u: In,
         ctx: contract.Context,
     ) contract.Evaluated(Out) {
         return switch (self.*) {
-            inline else => |*m| m.outputs(x, u, ctx),
+            inline else => |*m| m.outputs(u, ctx),
         };
     }
 };
@@ -67,12 +64,10 @@ pub const Freestream = struct {
 
     pub fn outputs(
         self: *const Freestream,
-        x: Model.State,
         u: Model.In,
         ctx: contract.Context,
     ) contract.Evaluated(Model.Out) {
         _ = self;
-        _ = x;
         _ = ctx;
         contract.assertFiniteFields(u);
         return .{ .value = .{ .airflow = .{
@@ -101,7 +96,7 @@ test "the source packages the body flow field without a placement" {
         .density = 1.225,
         .speed_of_sound = 340.0,
     };
-    const field = source().outputs(.{}, u, .{}).value.airflow;
+    const field = source().outputs(u, .{}).value.airflow;
     try std.testing.expectEqualDeep(u.velocity_body, field.origin.velocity);
     try std.testing.expectEqualDeep(u.rate_body, field.rate);
     try std.testing.expectEqual(u.density, field.origin.density);

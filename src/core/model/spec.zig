@@ -35,9 +35,6 @@ pub const ComponentSpec = struct {
     name: []const u8,
     component: Component,
     placement: Placement = .{},
-    /// Initial values of the component's states, in declaration order. Empty means defaults:
-    /// zero for scalars and vectors, identity for quaternions.
-    initial_state: []const f64 = &.{},
 };
 
 /// A boundary signal: an operating condition or a trim variable chosen by the analysis.

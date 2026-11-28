@@ -7,24 +7,21 @@
 //!              lifting-line wing, a table of measured polars, ...). All models of a kind
 //!              share the kind's signature, so swapping one for another never changes how
 //!              the vehicle is wired.
-//!   signature  Inputs, outputs, continuous states and the type of each port.
+//!   signature  Inputs and outputs, and the type of each port.
 //!
-//! A kind is a `union(enum)` declaring:
-//!   In, Out, State        structs of f64, Vec3, Quat or Wrench: one field per port
-//!   signature             built by `signature()` from the three structs above
+//! A kind is a stateless `union(enum)` declaring:
+//!   In, Out               structs of f64, Vec3, Quat, Wrench or Airflow: one field per port
+//!   signature             built by `signature()` from the two structs above
 //!   validate(self)        ?[]const u8: null when the parameters are usable
-//!   outputs(self, x, u)   y = g(x, u)          -> Evaluated(Out)
-//!   derivatives(self,x,u) dx/dt = f(x, u)      -> Evaluated(State), stateful kinds only
+//!   outputs(self, u)      y = g(u)          -> Evaluated(Out)
 //!
-//! A port has a shape (scalar, vec3, quat or wrench), a physical dimension, a quantity and
-//! a frame. The shape is derived from the field type; the rest is authored with helpers such
-//! as `scalar(dim.speed)` or `vec3(dim.force, .force, .body)`. Wide ports occupy several
-//! consecutive slots in the flat signal and state arrays.
+//! A port has a shape (scalar, vec3, quat, wrench or airflow), a physical dimension, a
+//! quantity and a frame. The shape is derived from the field type; the rest is authored with
+//! helpers such as `scalar(dim.speed)` or `vec3(dim.force, .force, .body)`. Wide ports occupy
+//! several consecutive slots in the flat signal arrays.
 //!
-//! Dynamics are built in from the start. A static component has no states and its outputs
-//! depend on its inputs (`feedthrough`). A dynamic component has states; if its outputs
-//! depend on states only (`feedthrough = false`), it breaks algebraic loops, which is what
-//! lets "velocity -> drag -> force -> acceleration -> velocity" be wired without a solver.
+//! Components are pure signal/force elements. Continuous inertial states live in the
+//! multibody tree (`Spec.multibody`), not in components.
 //!
 //! Error policy
 //!   * Bad parameters supplied by a person are an operating error, caught by `validate`
@@ -125,11 +122,6 @@ pub fn airflow(frame: Frame) PortType {
 pub const Signature = struct {
     inputs: []const Port,
     outputs: []const Port,
-    /// Continuous states. The time derivative of a state has the same slots.
-    states: []const Port,
-    /// True when some output algebraically depends on some input. Must be true for
-    /// stateless kinds. A stateful kind with false breaks algebraic loops.
-    feedthrough: bool,
 
     pub fn inputIndex(self: Signature, name: []const u8) ?u32 {
         return indexOf(self.inputs, name);
@@ -139,10 +131,6 @@ pub const Signature = struct {
         return indexOf(self.outputs, name);
     }
 
-    pub fn stateIndex(self: Signature, name: []const u8) ?u32 {
-        return indexOf(self.states, name);
-    }
-
     /// Slots occupied by all input ports of one component.
     pub fn inputSlots(self: Signature) u16 {
         return slots(self.inputs);
@@ -150,10 +138,6 @@ pub const Signature = struct {
 
     pub fn outputSlots(self: Signature) u16 {
         return slots(self.outputs);
-    }
-
-    pub fn stateSlots(self: Signature) u16 {
-        return slots(self.states);
     }
 };
 
@@ -231,24 +215,20 @@ pub fn slotCount(comptime T: type) u16 {
     return n;
 }
 
-/// Builds the signature of kind `M` from its In/Out/State structs and one port type per
-/// field. Everything is checked at compile time: a missing or superfluous entry, a field
-/// that is not f64/Vec3/Quat/Wrench, or a port whose shape does not match its field type is
-/// a compile error.
+/// Builds the signature of kind `M` from its In/Out structs and one port type per field.
+/// Everything is checked at compile time: a missing or superfluous entry, a field that is not
+/// f64/Vec3/Quat/Wrench/Airflow, or a port whose shape does not match its field type is a
+/// compile error.
 ///
-///   .in .out .state   `.{ .port_name = scalar(dim.speed), ... }`
+///   .in .out          `.{ .port_name = scalar(dim.speed), ... }`
 ///   .in_sum           `.{ .port_name = true }` marks summing inputs
-///   .feedthrough      bool
 pub fn signature(comptime M: type, comptime opts: anytype) Signature {
     comptime {
         const Opts = @TypeOf(opts);
         const in_sum = if (@hasField(Opts, "in_sum")) opts.in_sum else .{};
-        const state_types = if (@hasField(Opts, "state")) opts.state else .{};
         return .{
             .inputs = portsFrom(M.In, opts.in, in_sum, true),
             .outputs = portsFrom(M.Out, opts.out, .{}, false),
-            .states = portsFrom(M.State, state_types, .{}, false),
-            .feedthrough = opts.feedthrough,
         };
     }
 }
@@ -471,33 +451,28 @@ pub fn toSlice(comptime T: type, value: T, out: []f64) void {
     }
 }
 
-/// Compile-time proof that `M` honors the contract. The registry runs it on every kind.
+/// Compile-time proof that `M` honors the stateless contract. The registry runs it on every
+/// kind.
 pub fn assertKind(comptime M: type) void {
     comptime {
         switch (@typeInfo(M)) {
             .@"union" => {},
             else => @compileError(@typeName(M) ++ ": a kind must be a union(enum) of models"),
         }
-        const required = [_][]const u8{ "In", "Out", "State", "signature", "validate", "outputs" };
+        const required = [_][]const u8{ "In", "Out", "signature", "validate", "outputs" };
         for (required) |decl| {
             if (!@hasDecl(M, decl)) {
                 @compileError(@typeName(M) ++ " is missing required declaration '" ++ decl ++ "'");
             }
         }
+        if (@hasDecl(M, "State") or @hasDecl(M, "derivatives")) {
+            @compileError(@typeName(M) ++ ": component states are not supported; use multibody");
+        }
         const sig: Signature = M.signature;
-        const too_many = sig.inputs.len > limits.max_ports or
-            sig.outputs.len > limits.max_ports or sig.states.len > limits.max_ports;
+        const too_many = sig.inputs.len > limits.max_ports or sig.outputs.len > limits.max_ports;
         if (too_many) @compileError(@typeName(M) ++ " exceeds limits.max_ports");
-        const too_wide = sig.inputSlots() > limits.max_slots or
-            sig.outputSlots() > limits.max_slots or sig.stateSlots() > limits.max_slots;
+        const too_wide = sig.inputSlots() > limits.max_slots or sig.outputSlots() > limits.max_slots;
         if (too_wide) @compileError(@typeName(M) ++ " exceeds limits.max_slots");
-        const stateful = sig.states.len > 0;
-        if (stateful != @hasDecl(M, "derivatives")) {
-            @compileError(@typeName(M) ++ ": `derivatives` must exist exactly when it has states");
-        }
-        if (!stateful and !sig.feedthrough) {
-            @compileError(@typeName(M) ++ ": a stateless kind must have feedthrough = true");
-        }
     }
 }
 
@@ -505,33 +480,13 @@ pub fn assertKind(comptime M: type) void {
 pub fn outputsFlat(
     comptime M: type,
     model: *const M,
-    x: []const f64,
     u: []const f64,
     y: []f64,
     ctx: Context,
 ) Validity {
-    const r = model.outputs(fromSlice(M.State, x), fromSlice(M.In, u), ctx);
+    const r = model.outputs(fromSlice(M.In, u), ctx);
     toSlice(M.Out, r.value, y);
     return r.validity;
-}
-
-/// Flat-slice form of `derivatives`. Stateless kinds have nothing to compute.
-pub fn derivativesFlat(
-    comptime M: type,
-    model: *const M,
-    x: []const f64,
-    u: []const f64,
-    dx: []f64,
-    ctx: Context,
-) Validity {
-    if (comptime M.signature.states.len == 0) {
-        assert(dx.len == 0);
-        return .valid;
-    } else {
-        const r = model.derivatives(fromSlice(M.State, x), fromSlice(M.In, u), ctx);
-        toSlice(M.State, r.value, dx);
-        return r.validity;
-    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -553,12 +508,9 @@ fn sameBits(a: []const f64, b: []const f64) bool {
 }
 
 /// Checks, over `samples` random points that deliberately include out-of-range values:
-///   * outputs and derivatives are finite for any finite input (the optimizer may probe
-///     anywhere, so a model must degrade to a flagged result, never to NaN);
-///   * evaluation is deterministic, bit for bit, for the same context;
-///   * for kinds declared `feedthrough = false`, outputs ignore the inputs entirely
-///     (verified by replacing the inputs with NaN).
-/// The context carries no placement: the compiler resolves placements into generated nodes.
+///   * outputs are finite for any finite input (the optimizer may probe anywhere, so a model
+///     must degrade to a flagged result, never to NaN);
+///   * evaluation is deterministic, bit for bit, for the same context.
 pub fn expectKindContract(
     comptime M: type,
     model: *const M,
@@ -568,40 +520,20 @@ pub fn expectKindContract(
     const sig = M.signature;
     const ni = sig.inputSlots();
     const no = sig.outputSlots();
-    const ns = sig.stateSlots();
 
-    var x: [limits.max_slots]f64 = undefined;
     var u: [limits.max_slots]f64 = undefined;
     var y1: [limits.max_slots]f64 = undefined;
     var y2: [limits.max_slots]f64 = undefined;
-    var dx1: [limits.max_slots]f64 = undefined;
-    var dx2: [limits.max_slots]f64 = undefined;
 
     for (0..samples) |_| {
-        randomFill(x[0..ns], rng);
         randomFill(u[0..ni], rng);
         const ctx: Context = .{};
 
-        const v1 = outputsFlat(M, model, x[0..ns], u[0..ni], y1[0..no], ctx);
-        const v2 = outputsFlat(M, model, x[0..ns], u[0..ni], y2[0..no], ctx);
+        const v1 = outputsFlat(M, model, u[0..ni], y1[0..no], ctx);
+        const v2 = outputsFlat(M, model, u[0..ni], y2[0..no], ctx);
         for (y1[0..no]) |value| try std.testing.expect(std.math.isFinite(value));
         try std.testing.expectEqual(v1, v2);
         try std.testing.expect(sameBits(y1[0..no], y2[0..no]));
-
-        if (!sig.feedthrough) {
-            @memset(u[0..ni], std.math.nan(f64));
-            _ = outputsFlat(M, model, x[0..ns], u[0..ni], y2[0..no], ctx);
-            try std.testing.expect(sameBits(y1[0..no], y2[0..no]));
-            randomFill(u[0..ni], rng);
-        }
-
-        if (ns > 0) {
-            const d1 = derivativesFlat(M, model, x[0..ns], u[0..ni], dx1[0..ns], ctx);
-            const d2 = derivativesFlat(M, model, x[0..ns], u[0..ni], dx2[0..ns], ctx);
-            for (dx1[0..ns]) |value| try std.testing.expect(std.math.isFinite(value));
-            try std.testing.expectEqual(d1, d2);
-            try std.testing.expect(sameBits(dx1[0..ns], dx2[0..ns]));
-        }
     }
 }
 
@@ -611,11 +543,10 @@ pub fn expectKindContract(
 
 const toy = struct {
     const Model = union(enum) {
-        spring: Spring,
+        gain: Gain,
 
         pub const In = struct { force: f64, offset: f64 };
         pub const Out = struct { position: f64 };
-        pub const State = struct { position: f64, velocity: f64 };
         pub const signature = contract_signature;
 
         pub fn validate(self: *const Model) ParamCheck {
@@ -624,25 +555,17 @@ const toy = struct {
             };
         }
 
-        pub fn outputs(self: *const Model, x: State, u: In, ctx: Context) Evaluated(Out) {
-            _ = self;
-            _ = u;
-            _ = ctx;
-            return .{ .value = .{ .position = x.position } };
-        }
-
-        pub fn derivatives(self: *const Model, x: State, u: In, ctx: Context) Evaluated(State) {
+        pub fn outputs(self: *const Model, u: In, ctx: Context) Evaluated(Out) {
             _ = ctx;
             return switch (self.*) {
                 inline else => |*m| .{ .value = .{
-                    .position = x.velocity,
-                    .velocity = (u.force - m.k * (x.position - u.offset)) / m.mass,
+                    .position = (u.force - m.k * u.offset) / m.mass,
                 } },
             };
         }
     };
 
-    const Spring = struct { k: f64, mass: f64 };
+    const Gain = struct { k: f64, mass: f64 };
 
     const contract_signature = signature(Model, .{
         .in = .{
@@ -651,11 +574,6 @@ const toy = struct {
         },
         .in_sum = .{ .force = true },
         .out = .{ .position = scalar(base.dim.length) },
-        .state = .{
-            .position = scalar(base.dim.length),
-            .velocity = scalar(base.dim.speed),
-        },
-        .feedthrough = false,
     });
 };
 
@@ -666,7 +584,6 @@ const toy_wide = struct {
 
         pub const In = struct { v: base.Vec3, attitude: base.Quat };
         pub const Out = struct { effort: base.Wrench };
-        pub const State = struct {};
 
         pub const signature = contract_signature;
 
@@ -675,9 +592,8 @@ const toy_wide = struct {
             return null;
         }
 
-        pub fn outputs(self: *const Model, x: State, u: In, ctx: Context) Evaluated(Out) {
+        pub fn outputs(self: *const Model, u: In, ctx: Context) Evaluated(Out) {
             _ = self;
-            _ = x;
             _ = ctx;
             assertFiniteFields(u);
             return .{ .value = .{ .effort = .{
@@ -695,7 +611,6 @@ const toy_wide = struct {
             .attitude = quat(.body),
         },
         .out = .{ .effort = wrench(.body) },
-        .feedthrough = true,
     });
 };
 
@@ -708,11 +623,8 @@ test "signature is built from the port structs" {
     try std.testing.expect(sig.inputs[0].ptype.dim.eql(base.dim.force));
     try std.testing.expectEqual(@as(?u32, 1), sig.inputIndex("offset"));
     try std.testing.expectEqual(@as(?u32, null), sig.inputIndex("nope"));
-    try std.testing.expectEqual(@as(?u32, 1), sig.stateIndex("velocity"));
-    try std.testing.expect(!sig.feedthrough);
     try std.testing.expectEqual(@as(u16, 2), sig.inputSlots());
     try std.testing.expectEqual(@as(u16, 1), sig.outputSlots());
-    try std.testing.expectEqual(@as(u16, 2), sig.stateSlots());
     assertKind(toy.Model);
 }
 
@@ -721,7 +633,6 @@ test "wide ports carry slots and round-trip through flat slices" {
     const sig = Model.signature;
     try std.testing.expectEqual(@as(u16, 7), sig.inputSlots());
     try std.testing.expectEqual(@as(u16, 6), sig.outputSlots());
-    try std.testing.expectEqual(@as(u16, 0), sig.stateSlots());
     try std.testing.expectEqual(@as(u8, 3), sig.inputs[0].ptype.width());
     try std.testing.expectEqual(@as(u8, 4), sig.inputs[1].ptype.width());
     try std.testing.expectEqual(@as(u8, 6), sig.outputs[0].ptype.width());
@@ -738,7 +649,7 @@ test "wide ports carry slots and round-trip through flat slices" {
     var y: [6]f64 = undefined;
     try std.testing.expectEqual(
         Validity.valid,
-        outputsFlat(Model, &m, &.{}, &u, &y, .{}),
+        outputsFlat(Model, &m, &u, &y, .{}),
     );
     const out = fromSlice(Model.Out, &y);
     try std.testing.expectEqual(@as(f64, 1.0), out.effort.force.x);
@@ -771,24 +682,18 @@ test "port compatibility rejects shape, quantity, frame and dimension" {
 }
 
 test "flat marshalling round-trips and matches the typed call" {
-    const m: toy.Model = .{ .spring = .{ .k = 4.0, .mass = 2.0 } };
-    const x = [_]f64{ 0.5, -1.0 };
+    const m: toy.Model = .{ .gain = .{ .k = 4.0, .mass = 2.0 } };
     const u = [_]f64{ 10.0, 0.25 };
-    var dx: [2]f64 = undefined;
-    _ = derivativesFlat(toy.Model, &m, &x, &u, &dx, .{});
-    const typed = m.derivatives(
-        fromSlice(toy.Model.State, &x),
-        fromSlice(toy.Model.In, &u),
-        .{},
-    );
-    try std.testing.expectEqual(typed.value.position, dx[0]);
-    try std.testing.expectEqual(typed.value.velocity, dx[1]);
-    // (10 - 4 * (0.5 - 0.25)) / 2 = 4.5
-    try std.testing.expectApproxEqAbs(@as(f64, 4.5), dx[1], 1e-15);
+    var y: [1]f64 = undefined;
+    _ = outputsFlat(toy.Model, &m, &u, &y, .{});
+    const typed = m.outputs(fromSlice(toy.Model.In, &u), .{});
+    try std.testing.expectEqual(typed.value.position, y[0]);
+    // (10 - 4 * 0.25) / 2 = 4.5
+    try std.testing.expectApproxEqAbs(@as(f64, 4.5), y[0], 1e-15);
 }
 
 test "the generic property test accepts a well-behaved kind" {
-    const m: toy.Model = .{ .spring = .{ .k = 4.0, .mass = 2.0 } };
+    const m: toy.Model = .{ .gain = .{ .k = 4.0, .mass = 2.0 } };
     var rng = base.Rng.init(1);
     try expectKindContract(toy.Model, &m, &rng, 500);
 }

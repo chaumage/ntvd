@@ -17,12 +17,10 @@ const contract = @import("contract.zig");
 pub const Moment = struct {
     pub const In = struct { value: f64 };
     pub const Out = struct { value: f64 };
-    pub const State = struct {};
 
     pub const signature = contract.signature(Moment, .{
         .in = .{ .value = contract.scalar(base.dim.moment) },
         .out = .{ .value = contract.scalar(base.dim.moment) },
-        .feedthrough = true,
     });
 
     pub fn validate(self: *const Moment) contract.ParamCheck {
@@ -32,12 +30,10 @@ pub const Moment = struct {
 
     pub fn outputs(
         self: *const Moment,
-        x: State,
         u: In,
         ctx: contract.Context,
     ) contract.Evaluated(Out) {
         _ = self;
-        _ = x;
         _ = ctx;
         contract.assertFiniteFields(u);
         return .{ .value = .{ .value = u.value } };
@@ -47,12 +43,10 @@ pub const Moment = struct {
 pub const Force = struct {
     pub const In = struct { value: f64 };
     pub const Out = struct { value: f64 };
-    pub const State = struct {};
 
     pub const signature = contract.signature(Force, .{
         .in = .{ .value = contract.scalar(base.dim.force) },
         .out = .{ .value = contract.scalar(base.dim.force) },
-        .feedthrough = true,
     });
 
     pub fn validate(self: *const Force) contract.ParamCheck {
@@ -62,12 +56,10 @@ pub const Force = struct {
 
     pub fn outputs(
         self: *const Force,
-        x: State,
         u: In,
         ctx: contract.Context,
     ) contract.Evaluated(Out) {
         _ = self;
-        _ = x;
         _ = ctx;
         contract.assertFiniteFields(u);
         return .{ .value = .{ .value = u.value } };
@@ -77,12 +69,10 @@ pub const Force = struct {
 pub const Acceleration = struct {
     pub const In = struct { value: f64 };
     pub const Out = struct { value: f64 };
-    pub const State = struct {};
 
     pub const signature = contract.signature(Acceleration, .{
         .in = .{ .value = contract.scalar(base.dim.acceleration) },
         .out = .{ .value = contract.scalar(base.dim.acceleration) },
-        .feedthrough = true,
     });
 
     pub fn validate(self: *const Acceleration) contract.ParamCheck {
@@ -92,12 +82,10 @@ pub const Acceleration = struct {
 
     pub fn outputs(
         self: *const Acceleration,
-        x: State,
         u: In,
         ctx: contract.Context,
     ) contract.Evaluated(Out) {
         _ = self;
-        _ = x;
         _ = ctx;
         contract.assertFiniteFields(u);
         return .{ .value = .{ .value = u.value } };
@@ -111,14 +99,12 @@ pub const Model = union(enum) {
 
     pub const In = struct { value: f64 };
     pub const Out = struct { value: f64 };
-    pub const State = struct {};
 
     // Variants have identical width/shape; dim differs by variant. The registry uses the
     // variant signature at runtime. This satisfies the kind contract's static checks.
     pub const signature = contract.signature(Model, .{
         .in = .{ .value = contract.scalar(base.dim.moment) },
         .out = .{ .value = contract.scalar(base.dim.moment) },
-        .feedthrough = true,
     });
 
     pub fn validate(self: *const Model) contract.ParamCheck {
@@ -129,15 +115,13 @@ pub const Model = union(enum) {
 
     pub fn outputs(
         self: *const Model,
-        x: State,
         u: In,
         ctx: contract.Context,
     ) contract.Evaluated(Out) {
-        _ = x;
         contract.assertFiniteFields(u);
         const value = switch (self.*) {
             inline else => |*m| blk: {
-                const r = m.outputs(.{}, .{ .value = u.value }, ctx);
+                const r = m.outputs(.{ .value = u.value }, ctx);
                 break :blk r.value.value;
             },
         };
@@ -147,13 +131,13 @@ pub const Model = union(enum) {
 
 test "command models echo their input" {
     const moment: Model = .{ .moment = .{} };
-    const moment_out = moment.outputs(.{}, .{ .value = 3.0 }, .{}).value.value;
+    const moment_out = moment.outputs(.{ .value = 3.0 }, .{}).value.value;
     try std.testing.expectEqual(@as(f64, 3.0), moment_out);
     const force: Model = .{ .force = .{} };
-    const force_out = force.outputs(.{}, .{ .value = -2.0 }, .{}).value.value;
+    const force_out = force.outputs(.{ .value = -2.0 }, .{}).value.value;
     try std.testing.expectEqual(@as(f64, -2.0), force_out);
     const accel: Model = .{ .acceleration = .{} };
-    const accel_out = accel.outputs(.{}, .{ .value = 1.5 }, .{}).value.value;
+    const accel_out = accel.outputs(.{ .value = 1.5 }, .{}).value.value;
     try std.testing.expectEqual(@as(f64, 1.5), accel_out);
 }
 
