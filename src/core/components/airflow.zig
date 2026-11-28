@@ -1,18 +1,11 @@
-//! Airflow field source: packages body motion and atmospheric state as one shared field.
+//! Airflow field source: packages frame velocity, rate and atmospheric state as one field.
 //!
-//! Inputs   velocity_body [m/s], rate_body [rad/s], density [kg/m^3], sound speed [m/s]
-//! Output   airflow field in the body frame: origin velocity, density, sound speed and rate
+//! Inputs   velocity [m/s], rate [rad/s], density [kg/m^3], sound speed [m/s]
+//! Output   airflow field: origin velocity, density, sound speed and rate
 //!
-//! This kind has no placement. It describes the flow at the body origin; the compiler inserts
-//! a generated `flow_supply` node for every consumer, which resolves that field into the
-//! consumer's local frame using its placement and adds the `omega x r` rate shift.
-//!
-//! The field is deliberately not an alpha/beta/airspeed tuple: those are derived quantities,
-//! and a model may need to sample the field away from its origin. A model calls
-//! `airflow.sample(p_local)` and derives what it needs from the returned `Flow`.
-//!
-//! Validity: always valid for finite inputs. Non-finite inputs are rejected by the plan before
-//! the model sees them. The model has no parameters.
+//! U2: no magic body frame. The field is expressed in the frame its signals come from; use
+//! multibody frame sensors (U3) to supply those signals for a moving frame. The model has no
+//! parameters.
 
 const std = @import("std");
 const base = @import("base");
@@ -22,8 +15,8 @@ pub const Model = union(enum) {
     freestream: Freestream,
 
     pub const In = struct {
-        velocity_body: base.Vec3 = .{},
-        rate_body: base.Vec3 = .{},
+        velocity: base.Vec3 = .{},
+        rate: base.Vec3 = .{},
         density: f64 = 0.0,
         speed_of_sound: f64 = 0.0,
     };
@@ -31,12 +24,12 @@ pub const Model = union(enum) {
 
     pub const signature = contract.signature(Model, .{
         .in = .{
-            .velocity_body = contract.vec3(base.dim.speed, .velocity, .body),
-            .rate_body = contract.vec3(base.dim.angular_rate, .angular_rate, .body),
+            .velocity = contract.vec3(base.dim.speed, .velocity, .local),
+            .rate = contract.vec3(base.dim.angular_rate, .angular_rate, .local),
             .density = contract.scalar(base.dim.density),
             .speed_of_sound = contract.scalar(base.dim.speed),
         },
-        .out = .{ .airflow = contract.airflow(.body) },
+        .out = .{ .airflow = contract.airflow(.local) },
     });
 
     pub fn validate(self: *const Model) contract.ParamCheck {
@@ -72,11 +65,11 @@ pub const Freestream = struct {
         contract.assertFiniteFields(u);
         return .{ .value = .{ .airflow = .{
             .origin = .{
-                .velocity = u.velocity_body,
+                .velocity = u.velocity,
                 .density = u.density,
                 .speed_of_sound = u.speed_of_sound,
             },
-            .rate = u.rate_body,
+            .rate = u.rate,
         } } };
     }
 };
@@ -89,26 +82,23 @@ fn source() Model {
     return .{ .freestream = .{} };
 }
 
-test "the source packages the body flow field without a placement" {
+test "the source packages the flow field" {
     const u: Model.In = .{
-        .velocity_body = .{ .x = 10.0, .y = 2.0, .z = 1.0 },
-        .rate_body = .{ .z = 0.25 },
+        .velocity = .{ .x = 10.0, .y = 2.0, .z = 1.0 },
+        .rate = .{ .z = 0.25 },
         .density = 1.225,
         .speed_of_sound = 340.0,
     };
     const field = source().outputs(u, .{}).value.airflow;
-    try std.testing.expectEqualDeep(u.velocity_body, field.origin.velocity);
-    try std.testing.expectEqualDeep(u.rate_body, field.rate);
+    try std.testing.expectEqualDeep(u.velocity, field.origin.velocity);
+    try std.testing.expectEqualDeep(u.rate, field.rate);
     try std.testing.expectEqual(u.density, field.origin.density);
     try std.testing.expectEqual(u.speed_of_sound, field.origin.speed_of_sound);
 }
 
-test "the flow port is body frame and there are no scalar angle outputs" {
+test "the flow port is local frame" {
     const sig = Model.signature;
-    try std.testing.expectEqual(@as(u16, 8), sig.outputSlots());
-    try std.testing.expectEqual(@as(?u32, 0), sig.outputIndex("airflow"));
-    try std.testing.expect(sig.outputIndex("alpha") == null);
-    try std.testing.expectEqual(contract.Frame.body, sig.outputs[0].ptype.frame);
+    try std.testing.expectEqual(contract.Frame.local, sig.outputs[0].ptype.frame);
 }
 
 test "airflow honors the component contract" {

@@ -25,7 +25,6 @@ const base = @import("base");
 const components = @import("components");
 const multibody = @import("multibody");
 const contract = components.contract;
-const flow_supply = components.flow_supply;
 const frame_transform = components.frame_transform;
 const spec_mod = @import("spec.zig");
 const plan_mod = @import("plan.zig");
@@ -267,10 +266,7 @@ fn largestGeneratedCount() Count {
     return .{
         .nodes = 1,
         .links = 3,
-        .output_slots = @max(
-            frame_transform.Model.signature.outputSlots(),
-            flow_supply.Model.signature.outputSlots(),
-        ),
+        .output_slots = frame_transform.Model.signature.outputSlots(),
     };
 }
 
@@ -383,10 +379,49 @@ fn buildNodes(
         };
 
         const sig = cs.component.signature();
+        const parent_frame: ?u16 = if (cs.frame) |frame_name| blk: {
+            const mb_spec = spec.multibody orelse {
+                diag.set("component '{s}' references frame '{s}' but spec has no multibody", .{
+                    cs.name, frame_name,
+                });
+                return error.InvalidMultibody;
+            };
+            break :blk findMultibodyFrame(mb_spec, frame_name) orelse {
+                diag.set("component '{s}' references unknown multibody frame '{s}'", .{
+                    cs.name, frame_name,
+                });
+                return error.UnknownMultibodyFrame;
+            };
+        } else null;
+        if (parent_frame == null and spec.multibody != null) {
+            for (sig.inputs) |p| {
+                const frame_bearing = p.ptype.frame == .local or
+                    p.ptype.shape == .wrench or p.ptype.shape == .airflow;
+                if (frame_bearing) {
+                    diag.set(
+                        "component '{s}' needs an explicit frame in multibody specs",
+                        .{cs.name},
+                    );
+                    return error.InvalidMultibody;
+                }
+            }
+            for (sig.outputs) |p| {
+                const frame_bearing = p.ptype.frame == .local or
+                    p.ptype.shape == .wrench or p.ptype.shape == .airflow;
+                if (frame_bearing) {
+                    diag.set(
+                        "component '{s}' needs an explicit frame in multibody specs",
+                        .{cs.name},
+                    );
+                    return error.InvalidMultibody;
+                }
+            }
+        }
         const node = &plan.nodes[i];
         node.name = name;
         node.component = cs.component;
         node.placement = placement;
+        node.parent_frame = parent_frame;
         node.n_in = @intCast(sig.inputSlots());
         node.n_out = @intCast(sig.outputSlots());
         node.out_offset = out_cursor;
@@ -539,10 +574,10 @@ fn resolveMbWrench(
     source: spec_mod.MultibodyWrenchSpec,
     diag: *Diagnostic,
 ) CompileError!MbResolvedWrench {
-    if (findMultibodyFrame(spec.multibody.?, source.frame) == null) {
+    const target = findMultibodyFrame(spec.multibody.?, source.frame) orelse {
         diag.set("frame wrench names unknown frame '{s}'", .{source.frame});
         return error.InvalidMultibody;
-    }
+    };
     const expected = MbExpectation{
         .dim = .{},
         .shape = .wrench,
@@ -554,6 +589,26 @@ fn resolveMbWrench(
     if (endpoint.node != null and endpoint.frame != .local) {
         diag.set("a component wrench source must be in the local frame", .{});
         return error.InvalidMultibody;
+    }
+    if (endpoint.node) |node_index| {
+        const cs = spec.components[node_index];
+        const parent = cs.frame orelse {
+            diag.set("component '{s}' wrench source needs an explicit frame", .{cs.name});
+            return error.InvalidMultibody;
+        };
+        const parent_idx = findMultibodyFrame(spec.multibody.?, parent) orelse {
+            diag.set("component '{s}' references unknown multibody frame '{s}'", .{
+                cs.name, parent,
+            });
+            return error.UnknownMultibodyFrame;
+        };
+        if (parent_idx != target) {
+            diag.set(
+                "component wrench '{s}' in '{s}' targets '{s}'; U3 required",
+                .{ source.from, parent, source.frame },
+            );
+            return error.InvalidMultibody;
+        }
     }
     const signal = try resolveMbSignal(spec, plan, source.from, expected, diag);
     return .{ .signal = signal, .transform = mbWrenchTransform(spec, endpoint) };
@@ -823,7 +878,8 @@ fn buildMultibody(
         }
         if (joint.mode == .prescribed) {
             const expected = prescribedExpectation(source).?;
-            const signal = try resolveMbSignal(spec, plan, source.prescribed_acceleration_from.?, expected, diag);
+            const from = source.prescribed_acceleration_from.?;
+            const signal = try resolveMbSignal(spec, plan, from, expected, diag);
             for (0..joint.u_count) |local| {
                 mb_plan.prescribed_sources[joint.u_offset + local] = .{
                     .signal = signal,
@@ -852,7 +908,7 @@ fn buildMultibody(
 const FrameRef = union(enum) {
     none,
     world,
-    body,
+    /// Component-local frame; resolved at compile to a multibody frame via component.frame.
     local: u16,
 };
 
@@ -869,28 +925,19 @@ const Transform = struct {
     apply: frame_transform.Apply,
 };
 
-const FlowSupply = struct {
-    placement: base.Placement,
-};
-
-/// A node the compiler inserts so authored models stay free of placement and frame math.
+/// A node the compiler inserts so authored models stay free of frame math.
 const Generated = union(enum) {
     transform: Transform,
-    flow_supply: FlowSupply,
 
     fn outputSlots(self: Generated) usize {
         return switch (self) {
             .transform => frame_transform.Model.signature.outputSlots(),
-            .flow_supply => flow_supply.Model.signature.outputSlots(),
         };
     }
 
-    /// All generated nodes have one link from the source and one to the target; a world-frame
-    /// transform also reads the body attitude.
     fn links(self: Generated) usize {
         return switch (self) {
             .transform => 2,
-            .flow_supply => 2,
         };
     }
 };
@@ -911,12 +958,7 @@ fn classifyOne(
         diag.set("connection {s} -> {s} has a non-finite gain", .{ c.from, c.to });
         return error.InvalidGain;
     }
-    if (c.attachment != .signal) {
-        diag.set("connection {s} -> {s}: rigid/airflow attachments are removed; use multibody frame wrenches/sensors", .{
-            c.from, c.to,
-        });
-        return error.FrameMismatch;
-    }
+    // connections are signal-only in U2; rigid/airflow attachments removed.
     const from = try specSource(spec, c.from, diag);
     const to = try specTarget(spec, c.to, diag);
     try checkTypes(c, from, to, diag);
@@ -987,35 +1029,30 @@ fn frameTransform(
         diag.set("velocity transforms involving a local frame need rate_shift", .{});
         return error.FrameMismatch;
     }
-    // U1: only static local<->local/world-agnostic rotations via placements; no body-attitude dynamic transforms.
-    if (isBody(from.frame) or isBody(to.frame) or isWorld(from.frame) or isWorld(to.frame)) {
-        if (!(isLocal(from.frame) and isLocal(to.frame))) {
-            diag.set("body/world frame transforms require multibody frame sensors (U2/U3)", .{});
-            return error.FrameMismatch;
-        }
+    // U2: no magic body. Cross-frame world<->local and multibody-frame-relative kinematic
+    // transforms require frame sensors (U3). Only static local<->local transforms are allowed.
+    if (isWorld(from.frame) or isWorld(to.frame)) {
+        diag.set("world frame transforms require multibody frame sensors (U3)", .{});
+        return error.FrameMismatch;
     }
 
     var pre = base.Quat.identity;
     var post = base.Quat.identity;
     if (localNode(to.frame)) |n| pre = base.Quat.conjugate(try orientationOf(spec, n, diag));
     if (localNode(from.frame)) |n| post = try orientationOf(spec, n, diag);
-    return .{ .apply = .{ .mode = .rotate, .pre = pre, .post = post, .dynamic = .none } };
+    return .{ .apply = .{ .mode = .rotate, .pre = pre, .post = post } };
 }
 
 fn sameFrame(a: FrameRef, b: FrameRef) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
-        .none, .world, .body => true,
+        .none, .world => true,
         .local => |na| na == b.local,
     };
 }
 
 fn isNone(f: FrameRef) bool {
     return std.meta.activeTag(f) == .none;
-}
-
-fn isBody(f: FrameRef) bool {
-    return std.meta.activeTag(f) == .body;
 }
 fn isWorld(f: FrameRef) bool {
     return std.meta.activeTag(f) == .world;
@@ -1061,7 +1098,6 @@ fn frameOf(
     return switch (pt.frame) {
         .none => .none,
         .world => .world,
-        .body => .body,
         .local => if (node) |n| .{ .local = n } else {
             diag.set("'{s}' is in a local frame but has no owning component", .{text});
             return error.FrameMismatch;
@@ -1174,7 +1210,6 @@ fn buildResolved(
         if (cl.generated) |g| {
             switch (g) {
                 .transform => |t| try appendTransform(spec, plan, cl, t, &st, diag),
-                .flow_supply => |f| try appendFlowSupply(plan, cl, f, &st, diag),
             }
         } else {
             append(&st, .{
@@ -1235,45 +1270,6 @@ fn appendTransform(
         .to_port = @intCast(cl.to.index),
         .source = plan.n_external_slots + st.out_cursor +
             contract.slotsBefore(sig.outputs, sig.outputIndex(port_name).?),
-        .from_node = x_node,
-        .gain = 1.0,
-    });
-    st.generated += 1;
-    st.node_cursor += 1;
-    st.out_cursor += sig.outputSlots();
-}
-
-fn appendFlowSupply(
-    plan: *Plan,
-    cl: Classified,
-    f: FlowSupply,
-    st: *BuildState,
-    diag: *Diagnostic,
-) CompileError!void {
-    const sig = flow_supply.Model.signature;
-    const x_node = st.node_cursor;
-    plan.nodes[x_node] = .{
-        .name = try generatedName(st.generated, diag),
-        .component = .{ .flow_supply = .{ .apply = .{ .placement = f.placement } } },
-        .placement = .{},
-        .n_in = @intCast(sig.inputSlots()),
-        .n_out = @intCast(sig.outputSlots()),
-        .out_offset = st.out_cursor,
-        .inputs = @splat(.{}),
-    };
-    const port = sig.inputIndex("airflow").?;
-    append(st, .{
-        .to_node = x_node,
-        .to_port = @intCast(port),
-        .source = sourceSlot(plan, cl.from),
-        .from_node = cl.from.node,
-        .gain = cl.gain,
-    });
-    append(st, .{
-        .to_node = cl.to.node.?,
-        .to_port = @intCast(cl.to.index),
-        .source = plan.n_external_slots + st.out_cursor +
-            contract.slotsBefore(sig.outputs, sig.outputIndex("airflow").?),
         .from_node = x_node,
         .gain = 1.0,
     });
@@ -1555,10 +1551,10 @@ test "the old component cap is gone and an undersized buffer is refused" {
 test "velocity transforms involving a local frame need rate_shift" {
     const empty: Spec = .{ .components = &.{} };
     const from: SpecEndpoint = .{
-        .node = null,
+        .node = 0,
         .index = 0,
-        .ptype = contract.vec3(base.dim.speed, .velocity, .body),
-        .frame = .body,
+        .ptype = contract.vec3(base.dim.speed, .velocity, .local),
+        .frame = .{ .local = 0 },
     };
     const to: SpecEndpoint = .{
         .node = 1,
@@ -1577,10 +1573,10 @@ test "velocity transforms involving a local frame need rate_shift" {
 test "acceleration transforms are refused" {
     const empty: Spec = .{ .components = &.{} };
     const from: SpecEndpoint = .{
-        .node = null,
+        .node = 0,
         .index = 0,
-        .ptype = contract.vec3(base.dim.acceleration, .acceleration, .body),
-        .frame = .body,
+        .ptype = contract.vec3(base.dim.acceleration, .acceleration, .local),
+        .frame = .{ .local = 0 },
     };
     const to: SpecEndpoint = .{
         .node = 1,
@@ -1599,7 +1595,7 @@ test "acceleration transforms are refused" {
 test "a scalar with a frame is refused" {
     try expectFails(.{
         .components = &.{},
-        .externals = &.{.{ .name = "x", .dim = base.dim.force, .frame = .body }},
+        .externals = &.{.{ .name = "x", .dim = base.dim.force, .frame = .local }},
     }, error.FrameMismatch);
 }
 

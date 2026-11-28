@@ -1,16 +1,7 @@
-//! Generated flow supply: resolves a body-frame airflow field into one component's local frame.
+//! Flow supply: applies a static placement to an airflow field.
 //!
-//! Instances are created by `compile`, never authored. The compiler configures each instance
-//! with the consuming component's placement `(r, R)`, where `r` is the local origin in body
-//! coordinates and `R` maps local vectors to body vectors. With field origin velocity `v` and
-//! body-frame field rate `omega`:
-//!
-//!   v_local    = R^T (v + omega x r)
-//!   rate_local = R^T omega
-//!
-//! Density and sound speed pass through unchanged. This node is the only place that applies the
-//! rate shift, so a model receives local airflow and needs neither its placement nor the body
-//! state.
+//! U2: no magic body frame. This is a static field transform using compile-time placement;
+//! U3 will drive it from multibody frame sensors.
 
 const std = @import("std");
 const base = @import("base");
@@ -53,7 +44,7 @@ pub const Model = union(enum) {
     pub const Out = struct { airflow: base.Airflow };
 
     pub const signature = contract.signature(Model, .{
-        .in = .{ .airflow = contract.airflow(.body) },
+        .in = .{ .airflow = contract.airflow(.local) },
         .out = .{ .airflow = contract.airflow(.local) },
     });
 

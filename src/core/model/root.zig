@@ -19,7 +19,7 @@ pub const ComponentSpec = spec.ComponentSpec;
 pub const ConnectionSpec = spec.ConnectionSpec;
 pub const ExternalSpec = spec.ExternalSpec;
 pub const Placement = spec.Placement;
-pub const Attachment = spec.Attachment;
+// Attachment removed in U2.
 pub const Component = spec.Component;
 pub const MultibodySpec = spec.MultibodySpec;
 pub const MultibodyFrameSpec = spec.MultibodyFrameSpec;

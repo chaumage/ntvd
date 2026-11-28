@@ -251,5 +251,9 @@ test "rk4 integrates the tilting-motor milestone through the plan" {
         .y = x[5],
         .z = x[6],
     };
-    try std.testing.expectApproxEqAbs(1.0, @sqrt(attitude.w * attitude.w + attitude.x * attitude.x + attitude.y * attitude.y + attitude.z * attitude.z), 1.0e-9);
+    const norm = @sqrt(
+        attitude.w * attitude.w + attitude.x * attitude.x +
+            attitude.y * attitude.y + attitude.z * attitude.z,
+    );
+    try std.testing.expectApproxEqAbs(1.0, norm, 1.0e-9);
 }

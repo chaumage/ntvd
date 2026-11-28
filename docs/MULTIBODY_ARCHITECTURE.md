@@ -115,7 +115,7 @@ Implementation proceeds in layers, each independently testable:
 4. Kinematics: forward kinematics and Jacobians, including wrench-to-`tau` projection.
 5. Inverse dynamics and mass matrix: RNEA and CRBA.
 6. Open-tree forward dynamics: a dense solve first, then ABA as an optimization.
-7. Plan integration: multibody `q` and `u` alongside ordinary component states.
+7. Plan integration: multibody `q` and `u` are the integrated state.
 8. Force elements: ordinary components contribute wrenches or `tau` through signal paths.
 9. Out of scope: loops, couplers, constraint Jacobians, Lagrange multipliers and
    post-integration closure projection.

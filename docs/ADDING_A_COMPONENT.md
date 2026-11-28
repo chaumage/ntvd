@@ -92,45 +92,27 @@ replacing the inputs with NaN.
 
 ## D. Declare a local frame and a placement
 
-Every component works in its own local frame, and its axes are part of the kind's contract. At
-the top of the file state those axes explicitly: for an aero surface, x chord-forward,
-y span-right, z normal-down. Parameters such as areas and offsets are local; do not fold a
-vehicle-level position into them.
+Every component works in its own local frame, and its axes are part of the kind's contract.
+State those axes explicitly in the module header.
 
-The author supplies `ComponentSpec.placement` once per instance: `position_m` is the origin of
-the local frame in the body frame, and `attitude_rad` is its intrinsic Z-Y-X orientation
-relative to the body. There is no second place to write a position or an orientation, and no
-placement in the component's own parameters or context.
+In multibody specs, frame-bearing components declare `ComponentSpec.frame = "<multibody frame>"`
+and `placement` relative to that frame (`position_m`, intrinsic Z-Y-X `attitude_rad`). There is
+no magic body frame and no rigid/airflow attachment. Component wrenches are applied through
+`Spec.Multibody.frame_wrenches`.
 
-Never write frame math inside a kind:
-
-- a cross-frame `vec3` wire lowers to a generated `frame_transform` node;
-- a `.rigid` wire from a local `wrench` to `body.mount` lowers to that mount transform;
-- a body-frame field wired with `.attachment = .airflow` lowers to a generated `flow_supply`
-  node placed at the target.
-
-All three generated nodes are ordinary, inspectable nodes in the plan.
+Never write frame math inside a kind. Cross-frame static transforms may be generated; dynamic
+world/body transforms and moving-frame airflow supply require U3 frame sensors.
 
 ## E. Output vectors, not world coordinates
 
 A kind reports physical quantities in its declared frame, never a global position. Use
 `contract.vec3(dim, quantity, frame)`, `contract.wrench(frame)` and `contract.airflow(frame)`
-for wide ports; the shape comes from the field type (`Vec3`, `Quat`, `Wrench`, `Airflow`) and is
-checked against the declaration. Body state enters only through the `body` kind, and world
-conditions enter as externals. The framework supplies local airflow through a generated field
-supply; a kind samples that field in its own frame and derives what it needs.
+for wide ports; the shape comes from the field type and is checked against the declaration.
 
-Every airflow-interacting kind has the same shape: `local airflow in -> local wrench out`.
-A `wing` and a `thruster` differ only in how they turn a sampled `Flow` into a wrench. Do not add
-scalar mirrors next to a wrench output, and do not recompute local flow from placement or body
-state. All elements are 3D by default: a 1D or 2D study fixes the unwanted velocity, rate or
-parameter components to zero in the same 3D model.
-
-To deliver a force to the vehicle, wire the local wrench to `body.mount` once with
-`.attachment = .rigid`. The compiler inserts the rotation and the `r × F` moment. A `vec3`
-cross-frame signal uses a plain `.signal` wire and is rotated automatically; velocity
-transforms involving a local frame are rejected because they need the `ω × r` rate shift, which
-the `.airflow` attachment handles.
+Airflow-interacting kinds keep the same shape: local airflow in -> local wrench out. Components
+do not read placement or frame kinematics from hidden context. Moving-frame kinematics and
+airflow supply come from U3 frame sensors; component wrenches are applied via multibody frame
+wrenches.
 
 ## Checklist before merging
 

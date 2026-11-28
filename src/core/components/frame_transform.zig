@@ -1,17 +1,7 @@
 //! Frame transform: expresses a vector or a wrench in another frame.
 //!
-//! Instances are created by `compile`, never authored, and carry the whole transform in the
-//! model value: a pre-rotation, an optional body-attitude rotation, a post-rotation and an
-//! offset. One kind serves every frame change the compiler needs, so evaluation stays a plain
-//! node in the graph.
-//!
-//! Modes
-//!   rotate   v_out = q_eff * v_in
-//!   mount    F_body = q_eff * F_local,  M_body = q_eff * M_local + r x F_body
-//!
-//! `q_eff = pre * q? * post`, where `q` is the body attitude input. `dynamic` selects whether
-//! the body attitude enters directly (body -> parent), through its conjugate (parent -> body),
-//! or not at all. Every port is summing: a node uses only the input its mode needs.
+//! Instances are created by `compile`, never authored. U2: static transforms only (no
+//! body-attitude dynamic input). Dynamic frame transforms require multibody frame sensors (U3).
 
 const std = @import("std");
 const base = @import("base");
@@ -19,17 +9,12 @@ const contract = @import("contract.zig");
 
 pub const Mode = enum { rotate, mount };
 
-pub const Dynamic = enum { none, direct, conjugate };
-
 /// The transform an instance applies. All fields are resolved at compile time.
 pub const Apply = struct {
     mode: Mode,
-    /// Rotation applied after the dynamic body attitude (or alone when static).
     pre: base.Quat = .{},
-    /// Rotation applied last, in the destination frame.
     post: base.Quat = .{},
-    dynamic: Dynamic = .none,
-    /// Position of the source origin in body coordinates; used by `mount`.
+    /// Position of the source origin in parent/body coordinates; used by `mount`.
     r: base.Vec3 = .{},
 
     pub fn validate(self: *const Apply) contract.ParamCheck {
@@ -47,7 +32,7 @@ pub const Apply = struct {
     ) contract.Evaluated(Model.Out) {
         _ = ctx;
         contract.assertFiniteFields(u);
-        const q = self.effective(u.q);
+        const q = self.pre.mul(self.post);
         return switch (self.mode) {
             .rotate => .{ .value = .{ .v = q.rotate(u.v) } },
             .mount => blk: {
@@ -57,15 +42,6 @@ pub const Apply = struct {
             },
         };
     }
-
-    fn effective(self: *const Apply, q: base.Quat) base.Quat {
-        const mid = switch (self.dynamic) {
-            .none => base.Quat.identity,
-            .direct => q,
-            .conjugate => base.Quat.conjugate(q),
-        };
-        return self.pre.mul(mid).mul(self.post);
-    }
 };
 
 pub const Model = union(enum) {
@@ -73,8 +49,6 @@ pub const Model = union(enum) {
 
     pub const In = struct {
         v: base.Vec3 = .{},
-        q: base.Quat = .{},
-        omega: base.Vec3 = .{},
         wrench: base.Wrench = .{},
     };
     pub const Out = struct {
@@ -85,11 +59,9 @@ pub const Model = union(enum) {
     pub const signature = contract.signature(Model, .{
         .in = .{
             .v = contract.vec3(base.dim.length, .scalar, .local),
-            .q = contract.quat(.body),
-            .omega = contract.vec3(base.dim.angular_rate, .angular_rate, .body),
             .wrench = contract.wrench(.local),
         },
-        .in_sum = .{ .v = true, .q = true, .omega = true, .wrench = true },
+        .in_sum = .{ .v = true, .wrench = true },
         .out = .{
             .v = contract.vec3(base.dim.length, .scalar, .local),
             .wrench = contract.wrench(.local),
@@ -133,13 +105,10 @@ test "rotate applies the pre-rotation to a vector" {
     try std.testing.expectEqual(base.Validity.valid, r.validity);
 }
 
-test "a dynamic conjugate maps world back to body" {
+test "static rotation composes pre and post" {
     const yaw = base.Quat.fromEuler(0.0, 0.0, std.math.pi / 2.0);
-    const direct: Model = .{ .apply = .{ .mode = .rotate, .dynamic = .direct } };
-    const inverse: Model = .{ .apply = .{ .mode = .rotate, .dynamic = .conjugate } };
-    const v = base.Vec3{ .x = 1.0 };
-    try expectVec(.{ .y = 1.0 }, direct.outputs(.{ .v = v, .q = yaw }, .{}).value.v);
-    try expectVec(.{ .y = -1.0 }, inverse.outputs(.{ .v = v, .q = yaw }, .{}).value.v);
+    const m: Model = .{ .apply = .{ .mode = .rotate, .pre = yaw } };
+    try expectVec(.{ .y = 1.0 }, m.outputs(.{ .v = .{ .x = 1.0 } }, .{}).value.v);
 }
 
 test "mount rotates the force and translates the moment by r cross F" {
@@ -168,7 +137,7 @@ test "frame transform honors the component contract" {
     contract.assertKind(Model);
     var rng = base.Rng.init(61);
     const models = [_]Model{
-        .{ .apply = .{ .mode = .rotate, .dynamic = .direct } },
+        .{ .apply = .{ .mode = .rotate, .pre = base.Quat.fromEuler(0.1, 0.0, 0.3) } },
         .{ .apply = .{
             .mode = .mount,
             .pre = base.Quat.fromEuler(0.1, -0.2, 0.3),

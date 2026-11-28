@@ -63,7 +63,9 @@ pub const Quantity = enum {
 };
 
 /// Frame a vector port is expressed in. Scalars never have a frame.
-pub const Frame = enum { none, world, body, local };
+/// `world` is the inertial world frame. `local` is the component's local frame, resolved
+/// relative to an explicit multibody frame in the spec.
+pub const Frame = enum { none, world, local };
 
 pub const PortType = struct {
     dim: Dim,
@@ -471,7 +473,8 @@ pub fn assertKind(comptime M: type) void {
         const sig: Signature = M.signature;
         const too_many = sig.inputs.len > limits.max_ports or sig.outputs.len > limits.max_ports;
         if (too_many) @compileError(@typeName(M) ++ " exceeds limits.max_ports");
-        const too_wide = sig.inputSlots() > limits.max_slots or sig.outputSlots() > limits.max_slots;
+        const too_wide = sig.inputSlots() > limits.max_slots or
+            sig.outputSlots() > limits.max_slots;
         if (too_wide) @compileError(@typeName(M) ++ " exceeds limits.max_slots");
     }
 }
@@ -607,10 +610,10 @@ const toy_wide = struct {
 
     const contract_signature = signature(Model, .{
         .in = .{
-            .v = vec3(base.dim.speed, .velocity, .body),
-            .attitude = quat(.body),
+            .v = vec3(base.dim.speed, .velocity, .local),
+            .attitude = quat(.local),
         },
-        .out = .{ .effort = wrench(.body) },
+        .out = .{ .effort = wrench(.local) },
     });
 };
 
@@ -662,22 +665,21 @@ test "wide ports carry slots and round-trip through flat slices" {
 }
 
 test "port compatibility rejects shape, quantity, frame and dimension" {
-    const v_body = vec3(base.dim.speed, .velocity, .body);
+    const v_local = vec3(base.dim.speed, .velocity, .local);
     const v_world = vec3(base.dim.speed, .velocity, .world);
-    const f_body = vec3(base.dim.force, .force, .body);
+    const f_local = vec3(base.dim.force, .force, .local);
     const s = scalar(base.dim.speed);
-    try std.testing.expectEqual(@as(?Incompatibility, null), compatibility(v_body, v_body));
-    try std.testing.expectEqual(Incompatibility.shape, compatibility(s, v_body).?);
-    try std.testing.expectEqual(Incompatibility.quantity, compatibility(v_body, f_body).?);
-    try std.testing.expectEqual(Incompatibility.frame, compatibility(v_body, v_world).?);
+    try std.testing.expectEqual(@as(?Incompatibility, null), compatibility(v_local, v_local));
+    try std.testing.expectEqual(Incompatibility.shape, compatibility(s, v_local).?);
+    try std.testing.expectEqual(Incompatibility.quantity, compatibility(v_local, f_local).?);
+    try std.testing.expectEqual(Incompatibility.frame, compatibility(v_local, v_world).?);
     try std.testing.expectEqual(
         Incompatibility.dimension,
         compatibility(s, scalar(base.dim.force)).?,
     );
-    // A wrench is exempt from the single-dimension check.
     try std.testing.expectEqual(
         @as(?Incompatibility, null),
-        compatibility(wrench(.body), wrench(.body)),
+        compatibility(wrench(.local), wrench(.local)),
     );
 }
 

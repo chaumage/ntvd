@@ -157,23 +157,14 @@ model, never a separate kind. Scalar mirrors are not ports next to a wrench.
 - **Plan**: immutable and fully resolved; evaluation is flat loops over indices with no
   lookups and no error paths.
 
-A connection between different frames is accepted when both ends are `vec3`: compile inserts
-a generated `frame_transform` node that rotates the vector into the destination frame. The
-node is an ordinary component with a reserved name (`__x_<n>`), so it inherits evaluation,
-validity and ordering. A `scalar` has no frame and cannot cross one. A world-frame transform
-reads the designated body's `attitude`; if the plan has no such body, compilation fails.
+Connections are signal-only. Components with frame-bearing ports declare an explicit multibody
+frame; placement is resolved relative to that frame. Static local frame transforms may be
+generated as ordinary `frame_transform` nodes (`__x_<n>`). Dynamic world/body transforms and
+moving-frame airflow supply require U3 frame sensors.
 
-One body-frame `airflow` source may feed many consumers through `.attachment = .airflow`.
-Compile inserts a generated `flow_supply` node per consumer, configured with the target's
-placement: it rotates the origin velocity and rate into the local frame and adds `omega x r`.
-The source is unchanged and shareable; plain cross-frame field wires and non-unit gains are
-rejected. Models therefore receive local airflow and never read placement or body state.
-
-A rigidly attached component is one `.rigid` wire from its local `wrench` output to the
-designated body's `mount` input. Compile generates a single mount node
-(`F_body = R F_local`, `M_body = R M_local + r × F_body`) from the source's placement, and
-`body.mount` sums the contributions of every attached component. A component may attach at
-most once; a second wire is `MultiplyDriven`.
+Component wrenches are applied to multibody through `Spec.Multibody.frame_wrenches`, targeting
+an explicit multibody frame. There is no magic body frame, no rigid attachment, and no airflow
+attachment.
 
 Structural mistakes are therefore caught once, when the model is built, never in a hot loop.
 

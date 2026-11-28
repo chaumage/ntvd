@@ -66,9 +66,11 @@ pub const InputWiring = struct {
 pub const Node = struct {
     name: Name,
     component: Component,
-    /// Placement of the component's local frame in the body frame. Generated nodes use the
-    /// identity; the transform itself is stored in the component value.
+    /// Placement of the component's local frame in its resolved parent frame. Generated nodes
+    /// use identity; the transform itself is stored in the component value.
     placement: base.Placement,
+    /// Resolved multibody frame index for local placement, if compiled against multibody.
+    parent_frame: ?u16 = null,
     /// Total input slots of this node, the sum of the port widths.
     n_in: u8,
     /// Total output slots, the sum of the port widths.

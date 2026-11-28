@@ -11,62 +11,40 @@ positive end of the axis towards the origin.
 
 | Frame | Axes | Used by |
 |---|---|---|
-| **World (inertial)** | `x` north, `y` east, `z` **down** (NED) | externals, body position, gravity |
-| **Body** | `x` forward, `y` right, `z` **down** | the vehicle's rigid body |
-| **Local** | defined by each kind (see below) | a component's parameters and ports |
+| **World (inertial)** | `x` north, `y` east, `z` **down** (NED) | externals, gravity, world position |
+| **Multibody frame** | named frame in `Spec.multibody.frames` | bodies/joints/sensors/wrench application |
+| **Local** | defined by each kind (see below) | component parameters and ports |
 
-Gravity is the acceleration `(0, 0, +g)` in world coordinates; at level attitude the
-gravitational force is `(0, 0, +m g)` in the body frame.
+Gravity is configured by `Spec.multibody.gravity_world` (world NED, default `(0,0,+g)`).
 
-A component's **local** frame is its natural frame. Its parameters and its ports are expressed
-there, never in world coordinates. Kinds define their axes in their module header; the first
-ones are:
+A component's **local** frame is its natural frame. In multibody specs, frame-bearing components
+declare `frame = "<multibody frame>"`; placement is relative to that frame. There is no magic
+body frame.
+
+Kinds define local axes in their module headers:
 
 - **Wing / lifting surface:** `x` chordwise forward, `y` spanwise right, `z` normal down.
   Positive angle of attack gives lift along local `-z`; positive drag is along local `-x`;
   positive sideslip gives side force along local `+y`.
-- **Thruster:** `x` along the thrust axis, positive forward. It consumes the same local airflow
-  field as a wing; axial flow drives a local wrench along `+x` with an optional local moment.
-- **Airflow source:** a body-frame field at the vehicle origin: velocity `v`, body rate `omega`,
-  density and sound speed. It has no placement. The compiler supplies a local copy to each
-  consumer, so a model never resolves body motion itself.
-
-For a field source at the body origin and a consumer placed at `r` with body-to-local rotation
-`R`, the compiler-inserted `flow_supply` node computes
-
-```
-v_local    = R^T (v + omega x r)
-rate_local = R^T omega
-```
-
-A model samples the supplied field at any local point `p`:
-
-```
-v(p)     = v_local + rate_local x p
-alpha    = atan2(v(p).z, v(p).x)
-beta     = atan2(v(p).y, hypot(v(p).x, v(p).z))
-airspeed = |v(p)|
-```
-
-Wire a body-frame field output to a local-field input with `.attachment = .airflow`; the
-compiler inserts `flow_supply` using the **target** component's placement. A plain cross-frame
-field wire is rejected, and the attachment gain must be `1.0`. The generic vector transform
-still refuses a local destination because velocity alone cannot carry the `omega x r` shift.
+- **Thruster:** `x` along thrust axis, positive forward. Consumes local airflow and produces a
+  local wrench.
+- **Airflow field:** packages velocity, rate, density, sound speed. Moving-frame kinematics are
+  supplied by U3 frame sensors; U2 treats it as an explicit signal.
 
 ## 2. Placements
 
 A `ComponentSpec.placement` is **body-relative** and fixed for the whole run (relative motion
 between components is out of scope for now):
 
-- `position_m`: the origin of the local frame, in the body frame, metres.
-- `attitude_rad`: intrinsic Z-Y-X `(roll, pitch, yaw)`, radians, giving **body ← local**.
+- `position_m`: origin of the local frame in the declared parent multibody frame, metres.
+- `attitude_rad`: intrinsic Z-Y-X `(roll, pitch, yaw)`, radians, giving **parent ← local**.
 
-The rotation matrix `R` maps local coordinates to the body frame: `p_body = R · p_local`.
-A rigid attachment of a component to the vehicle transfers its local wrench to the body origin:
+The rotation matrix `R` maps local coordinates to the parent frame: `p_parent = R · p_local`.
+A local wrench applied at that point is shifted by the static placement transform:
 
 ```
-F_body = R · F_local
-M_body = R · M_local + r_body × F_body
+F_parent = R · F_local
+M_parent = R · M_local + r_parent × F_parent
 ```
 
 ## 3. Orientation representation
@@ -96,49 +74,25 @@ aerodynamic rows are pinned by tests in `src/core/base/airflow.zig`,
 | positive pitch rate `q` | nose up | `Quat: positive body rates match the sign table` |
 | positive yaw rate `r` | nose right | `Quat: positive body rates match the sign table` |
 | force `F = (1, 0, 0)` at `r = (0, 0, -0.4)` (above the CG, z is down) | moment `-y` (`r × F`), nose down | `compile: a rigid wrench at an offset` |
-| gravity at level attitude | body force `(0, 0, +m g)` | `body: gravity is world-down and rotates into the body frame` |
+| gravity at level attitude | world/body force aligned with +z in NED | multibody gravity tests |
 | envelope path angle `gamma > 0` | world velocity has `+z` (descending); body pitch is `alpha - gamma` | `envelope: glider vertical dive` |
 | positive yaw of 90° | body `+x` maps to world `+y` | `Quat: identity and basis rotations` |
 | positive pitch of 90° | body `+x` maps to world `-z` (up) | `Quat: identity and basis rotations` |
 | positive roll of 90° | body `+y` maps to world `+z` (down) | `Quat: identity and basis rotations` |
 | `toEuler(fromEuler(roll, pitch, yaw))` | `(roll, pitch, yaw)` for `\|pitch\| < 90°` | `Quat: Eulers round-trip` |
 
-## 5. Rigid attachment
+## 5. Frame wiring (U2)
 
-A component is attached to the vehicle with **one** connection:
+U2 removes magic body frame, rigid attachments and airflow attachments.
 
-```zig
-.{ .from = "wing.wrench", .to = "body.mount", .attachment = .rigid },
-```
-
-- The source is a `wrench` output in the component's local frame.
-- The destination is the designated body's wrench summing input, in the body frame.
-- `compile` generates one mount node from the source's placement, applying the transform of
-  §2. There is no implicit second link and no separate force/moment wiring. The node is
-  ordinary and inspectable as `__x_<n>`; its `wrench` output is what drives `body.mount`.
-- A component attaches at most once: a second `.rigid` wire from the same component is
-  `MultiplyDriven`. Different components may all attach to the same mount, whose
-  contributions add.
-- A non-wrench source is `RigidAttachmentNotWrench`; a destination other than the body's mount
-  is `RigidAttachmentToNonBody`; a rigid attachment with no designated body is `AmbiguousBody`.
-- The connection `gain` is dimensionless and applies to the whole wrench; normally `1.0`.
-  Reverse a sign in the component's local vectors, not in the attachment.
-
-## 6. Airflow attachment
-
-Every airflow-interacting kind has the same interface: a local `airflow` input and a local
-`wrench` output. One body-frame source can feed many consumers:
-
-```zig
-.{ .from = "flow.airflow", .to = "wing.airflow", .attachment = .airflow },
-.{ .from = "flow.airflow", .to = "motor.airflow", .attachment = .airflow },
-```
-
-- The source must be a body-frame field output; the target must be a local-frame field input.
-- The compiler generates one `flow_supply` node per consumer with the target's placement. It is
-  ordinary and inspectable as `__x_<n>`; the source field is unchanged and can be shared.
-- The gain must be `1.0`: rotating and shifting a field is not a scalar scaling operation.
-- A model may add probe points inside its own frame without changing its ports or wiring.
+- Connections are signal-only. Cross-frame semantics are explicit: component local frames are
+  resolved against declared multibody frames via `ComponentSpec.frame`.
+- A component wrench is applied to multibody through `Spec.Multibody.frame_wrenches`, naming a
+  target multibody frame and a wrench signal source. In U2 the source must be in the same
+  resolved frame as the target (static placement transform only); cross-frame frame-sensor
+  transforms are U3.
+- Dynamic world/body vector transforms and generated airflow supply from moving frames require
+  multibody frame sensors (U3). Static local transforms may still be generated where valid.
 
 ## 7. Body dynamics
 

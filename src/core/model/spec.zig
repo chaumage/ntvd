@@ -21,12 +21,11 @@ const mb_topology = multibody.topology;
 
 pub const Component = components.Component;
 
-/// Where a component sits in the vehicle, and how it is turned. Both are relative to the body
-/// frame: the vehicle's pose is the body's state, and the assembly is fixed.
+/// Where a component sits relative to an explicit multibody frame. The assembly is fixed.
 pub const Placement = struct {
-    /// Position of the component's origin in the body frame, metres.
+    /// Position of the component's origin in the parent frame, metres.
     position_m: base.Vec3 = .{},
-    /// Orientation of the local frame relative to the body frame, radians, intrinsic Z-Y-X
+    /// Orientation of the local frame relative to the parent frame, radians, intrinsic Z-Y-X
     /// (roll, pitch, yaw).
     attitude_rad: base.Vec3 = .{},
 };
@@ -34,6 +33,9 @@ pub const Placement = struct {
 pub const ComponentSpec = struct {
     name: []const u8,
     component: Component,
+    /// Multibody frame this component's local placement is expressed in. Required when the
+    /// spec has multibody and the component uses frame-bearing ports; ignored otherwise.
+    frame: ?[]const u8 = null,
     placement: Placement = .{},
 };
 
@@ -48,18 +50,6 @@ pub const ExternalSpec = struct {
     frame: contract.Frame = .none,
 };
 
-/// How a connection attaches its source to its target.
-pub const Attachment = enum {
-    /// A plain signal link. Cross-frame vectors are rotated by a generated node.
-    signal,
-    /// A rigid attachment of the source component to the vehicle: a wrench delivered to the
-    /// body's mount point and translated by the source's placement.
-    rigid,
-    /// A shared airflow field delivered to a component's local frame. The compiler inserts a
-    /// supply node using the target's placement; the model never resolves body motion itself.
-    airflow,
-};
-
 pub const ConnectionSpec = struct {
     /// An external name, or "component.output".
     from: []const u8,
@@ -68,7 +58,6 @@ pub const ConnectionSpec = struct {
     /// Dimensionless factor applied to the signal, typically -1 to turn a drag magnitude into
     /// a force along the axis. Applied to every source of a summing input individually.
     gain: f64 = 1.0,
-    attachment: Attachment = .signal,
 };
 
 /// A frame in an explicitly declared multibody tree. `frames[0]` is the static world frame.

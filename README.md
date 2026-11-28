@@ -49,12 +49,9 @@ const spec: model.Spec = .{
     },
     .connections = &.{
         .{ .from = "altitude", .to = "air.altitude" },
-        .{ .from = "body.velocity_body", .to = "flow.velocity_body" },
-        .{ .from = "body.rate_body",     .to = "flow.rate_body" },
         .{ .from = "air.density",        .to = "flow.density" },
         .{ .from = "air.speed_of_sound", .to = "flow.speed_of_sound" },
-        .{ .from = "flow.airflow", .to = "wing.airflow", .attachment = .airflow },
-        .{ .from = "wing.wrench",  .to = "body.mount",   .attachment = .rigid },
+        // U2+: frame kinematics/airflow supply come from multibody frame sensors (U3).
     },
 };
 
